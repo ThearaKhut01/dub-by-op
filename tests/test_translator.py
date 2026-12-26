@@ -99,3 +99,30 @@ def test_gemini_503_high_demand_retries_same_model_only(monkeypatch):
     )
     assert out[0].translated_text == "សួស្តីកម្ពុជា"
     assert len(attempts) == 3
+
+
+def test_web_gemini_prompt_parse_and_apply():
+    from app.engines.translator import (
+        apply_web_gemini_reply,
+        build_web_gemini_prompt,
+        parse_web_gemini_reply,
+    )
+
+    segs = [
+        DubSegment(id="w1", index=0, start=0.0, end=1.5, source_text="Hello everyone"),
+        DubSegment(id="w2", index=1, start=1.6, end=3.2, source_text="Welcome back"),
+    ]
+    prompt = build_web_gemini_prompt(segs, target_lang="km")
+    assert "[1] Hello everyone" in prompt and "[2] Welcome back" in prompt
+    assert "Khmer" in prompt
+
+    # Supports fenced JSON with chat prose around it
+    reply_json = 'Here is the translation:\n```json\n["សួស្តីអ្នកទាំងអស់គ្នា", "សូមស្វាគមន៍ការត្រឡប់មកវិញ"]\n```'
+    assert parse_web_gemini_reply(reply_json, 2) == ["សួស្តីអ្នកទាំងអស់គ្នា", "សូមស្វាគមន៍ការត្រឡប់មកវិញ"]
+
+    # Supports numbered lines
+    reply_num = "[1] សួស្តីអ្នកទាំងអស់គ្នា\n[2] សួស្តី สวัสดี"
+    updated, warns = apply_web_gemini_reply(segs, reply_num, target_lang="km")
+    assert updated[0].translated_text == "សួស្តីអ្នកទាំងអស់គ្នា"
+    assert updated[0].leak_warning == ""
+    assert warns == 1 and "Mixed-script leak" in updated[1].leak_warning

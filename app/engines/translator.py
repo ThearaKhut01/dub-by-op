@@ -78,14 +78,107 @@ def _extract_json_array(raw: str, expected_len: int) -> List[str]:
     start = text.find("[")
     end = text.rfind("]")
     if start != -1 and end != -1 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, list) and len(parsed) == expected_len:
-            return [str(x).strip() for x in parsed]
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, list) and len(parsed) == expected_len:
+                return [str(x).strip() for x in parsed]
+        except Exception:
+            pass
     # Line-by-line fallback if model returned numbered lines
-    lines = [re.sub(r"^\s*\d+[\.\)\-:]\s*", "", ln).strip() for ln in text.splitlines() if ln.strip()]
+    lines = [re.sub(r"^\s*(?:\[\d+\]|\d+[\.\)\-:])\s*", "", ln).strip() for ln in text.splitlines() if ln.strip()]
     if len(lines) == expected_len:
         return lines
     raise ValueError(f"Expected {expected_len} translated lines, got {len(lines)} from: {text[:160]}")
+
+
+def build_web_gemini_prompt(segments: List[DubSegment], target_lang: str = "km") -> str:
+    """Build a clean copy-paste prompt for Web Gemini Chat (https://gemini.google.com)."""
+    lines = [(s.source_text or "").strip() for s in segments]
+    if target_lang.lower().startswith("km"):
+        lang_desc = "natural spoken Khmer (Cambodian script \u1780-\u17FF)"
+        extra = (
+            "- Output 100% pure Khmer script only (digits/punctuation allowed).\n"
+            "- NEVER include any Thai, Chinese, Japanese, or Korean characters.\n"
+            "- Keep each line concise and natural for video dubbing.\n"
+        )
+    else:
+        lang_desc = f"natural spoken {target_lang}"
+        extra = "- Keep each line concise and natural for video dubbing.\n"
+
+    numbered = "\n".join(f"[{i + 1}] {txt}" for i, txt in enumerate(lines))
+    return (
+        f"Translate the following {len(lines)} video subtitle lines into {lang_desc}.\n"
+        f"{extra}"
+        f"- Keep the EXACT same count ({len(lines)} lines) in the exact same order.\n"
+        f"- Reply ONLY with a valid JSON array of {len(lines)} translated strings (or numbered [1]..[{len(lines)}] lines) with no extra explanation.\n\n"
+        f"{numbered}"
+    )
+
+
+def parse_web_gemini_reply(raw_text: str, expected_count: int) -> List[str]:
+    """Parse Web Gemini Chat reply from JSON array, markdown fenced JSON, numbered lines, or plain lines."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError(f"Reply is empty (expected {expected_count} lines).")
+
+    # 1. Look inside fenced code blocks first if present
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    candidate_blocks = [fence_match.group(1).strip(), text] if fence_match else [text]
+
+    for block in candidate_blocks:
+        start = block.find("[")
+        end = block.rfind("]")
+        if start != -1 and end != -1 and end > start:
+            try:
+                parsed = json.loads(block[start : end + 1])
+                if isinstance(parsed, list) and len(parsed) == expected_count:
+                    return [str(x).strip() for x in parsed]
+            except Exception:
+                pass
+
+    # 2. Extract numbered lines like "[1] ...", "1. ...", "1) ..."
+    numbered_re = re.compile(r"^\s*(?:\[(\d+)\]|(\d+)[\.\)\-:])\s*(.+?)\s*$")
+    numbered_items: List[str] = []
+    for ln in text.splitlines():
+        m = numbered_re.match(ln)
+        if m:
+            numbered_items.append(m.group(3).strip())
+    if len(numbered_items) == expected_count:
+        return numbered_items
+
+    # 3. Clean plain non-empty lines (skipping markdown fence lines)
+    plain = [
+        ln.strip()
+        for ln in text.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    ]
+    if len(plain) == expected_count:
+        return plain
+
+    raise ValueError(
+        f"Expected {expected_count} translated lines, but detected {len(numbered_items) or len(plain)} lines. "
+        "Please make sure you copied the full Gemini response."
+    )
+
+
+def apply_web_gemini_reply(
+    segments: List[DubSegment],
+    raw_text: str,
+    target_lang: str = "km",
+) -> Tuple[List[DubSegment], int]:
+    """Apply parsed Web Gemini reply to segments and run Khmer mixed-script leak verification."""
+    translated = parse_web_gemini_reply(raw_text, len(segments))
+    warnings = 0
+    is_km = target_lang.lower().startswith("km")
+    for seg, out_txt in zip(segments, translated):
+        seg.translated_text = out_txt
+        seg.leak_warning = ""
+        if is_km:
+            clean, leaked = verify_khmer_script_clean(out_txt)
+            if not clean:
+                seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked[:8])}"
+                warnings += 1
+    return segments, warnings
 
 
 class TranslationEngine:

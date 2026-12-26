@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import webbrowser
+from typing import List
+
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFormLayout,
@@ -13,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMessageBox,
     QPushButton,
     QStackedWidget,
     QTableWidget,
@@ -24,6 +29,14 @@ from PySide6.QtWidgets import (
 
 from app.core.config import AppSettings, StoragePaths
 from app.core.key_store import KeyPoolManager, mask_api_key
+from app.core.models import DubSegment
+from app.engines.translator import (
+    apply_web_gemini_reply,
+    build_web_gemini_prompt,
+    parse_web_gemini_reply,
+)
+
+WEB_GEMINI_URL = "https://gemini.google.com/app"
 
 
 class ProvidersDialog(QDialog):
@@ -89,7 +102,8 @@ class ProvidersDialog(QDialog):
 
         form = QFormLayout()
         self.cmb_provider = QComboBox()
-        self.cmb_provider.addItem("Google Gemini", "gemini")
+        self.cmb_provider.addItem("Google Gemini API", "gemini")
+        self.cmb_provider.addItem("Web Gemini Chat (Free Copy / Paste)", "web_gemini")
         self.cmb_provider.addItem("OpenAI", "openai")
         self.cmb_provider.addItem("Custom OpenAI-Compatible", "custom_openai")
         self.cmb_provider.addItem("Google Translate (Free / No Key)", "google_translate")
@@ -233,3 +247,151 @@ class ProvidersDialog(QDialog):
         events = self.key_pool.snapshot_events()
         lines = [f"[{e['time']}] {e['provider']} ({e['key']}): {e['detail']}" for e in reversed(events[-40:])]
         self.txt_events.setPlainText("\n".join(lines))
+
+
+class WebGeminiAssistDialog(QDialog):
+    """Guided 2-step Web Gemini Chat assistant: Copy prompt -> Open gemini.google.com -> Paste reply into Dubbing Track."""
+
+    def __init__(
+        self,
+        segments: List[DubSegment],
+        target_lang: str = "km",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.segments = segments
+        self.target_lang = target_lang
+        self.applied_warnings = 0
+        self._prompt = build_web_gemini_prompt(segments, target_lang=target_lang)
+
+        self.setWindowTitle("Web Gemini Chat Assist — Dub by OP")
+        self.setFixedSize(780, 620)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 14, 14, 14)
+        root.setSpacing(10)
+
+        hdr = QLabel(f"Web Gemini Chat — Free Assisted Translation ({len(segments)} lines)")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
+        sub = QLabel(
+            "Step 1: Copy prompt & open gemini.google.com → Paste in Gemini Chat → "
+            "Step 2: Copy Gemini's reply and paste below."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        root.addWidget(hdr)
+        root.addWidget(sub)
+
+        # Step 1: Generated prompt preview + Copy & Open button
+        s1_bar = QHBoxLayout()
+        lbl_s1 = QLabel("Step 1 — Prompt Ready for Web Gemini")
+        lbl_s1.setStyleSheet("font-weight: 700; color: #38BDF8; font-size: 12px;")
+        btn_copy_open = QPushButton("Copy Prompt && Open Gemini Web")
+        btn_copy_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_copy_open.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7C3AED, stop:1 #0284C7); "
+            "color: #FFFFFF; font-weight: 700; border-radius: 6px; padding: 6px 14px; }"
+            "QPushButton:hover { background: #0284C7; }"
+        )
+        btn_copy_open.clicked.connect(self._copy_and_open)
+
+        btn_copy_only = QPushButton("Copy Prompt Only")
+        btn_copy_only.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_copy_only.clicked.connect(self._copy_only)
+
+        s1_bar.addWidget(lbl_s1)
+        s1_bar.addStretch(1)
+        s1_bar.addWidget(btn_copy_only)
+        s1_bar.addWidget(btn_copy_open)
+        root.addLayout(s1_bar)
+
+        self.txt_prompt = QTextEdit()
+        self.txt_prompt.setReadOnly(True)
+        self.txt_prompt.setPlainText(self._prompt)
+        self.txt_prompt.setFixedHeight(175)
+        root.addWidget(self.txt_prompt)
+
+        # Step 2: Paste Gemini reply + live validation
+        s2_bar = QHBoxLayout()
+        lbl_s2 = QLabel("Step 2 — Paste Gemini's Reply Here")
+        lbl_s2.setStyleSheet("font-weight: 700; color: #34D399; font-size: 12px;")
+        btn_paste = QPushButton("Paste from Clipboard")
+        btn_paste.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_paste.clicked.connect(self._paste_clipboard)
+        s2_bar.addWidget(lbl_s2)
+        s2_bar.addStretch(1)
+        s2_bar.addWidget(btn_paste)
+        root.addLayout(s2_bar)
+
+        self.txt_reply = QTextEdit()
+        self.txt_reply.setPlaceholderText(
+            "Paste the JSON array or numbered lines returned by gemini.google.com here..."
+        )
+        self.txt_reply.textChanged.connect(self._validate_live)
+        root.addWidget(self.txt_reply, 1)
+
+        # Footer status + Apply button
+        foot = QHBoxLayout()
+        self.lbl_check = QLabel(f"Waiting for {len(segments)} translated lines...")
+        self.lbl_check.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_apply = QPushButton("Apply to Dubbing Track")
+        self.btn_apply.setEnabled(False)
+        self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_apply.setStyleSheet(
+            "QPushButton { background: #059669; color: #FFFFFF; font-weight: 700; border-radius: 6px; padding: 7px 16px; }"
+            "QPushButton:hover { background: #047857; }"
+            "QPushButton:disabled { background: #1E293B; color: #475569; }"
+        )
+        self.btn_apply.clicked.connect(self._apply_reply)
+
+        foot.addWidget(self.lbl_check, 1)
+        foot.addWidget(btn_cancel)
+        foot.addWidget(self.btn_apply)
+        root.addLayout(foot)
+
+    def _copy_only(self) -> None:
+        QApplication.clipboard().setText(self._prompt)
+        self.lbl_check.setText("Prompt copied to clipboard. Paste it into Gemini Web Chat.")
+        self.lbl_check.setStyleSheet("color: #38BDF8; font-size: 12px;")
+
+    def _copy_and_open(self) -> None:
+        QApplication.clipboard().setText(self._prompt)
+        webbrowser.open(WEB_GEMINI_URL)
+        self.lbl_check.setText("Prompt copied & opened gemini.google.com — paste there, then copy the reply back here.")
+        self.lbl_check.setStyleSheet("color: #38BDF8; font-size: 12px;")
+
+    def _paste_clipboard(self) -> None:
+        txt = QApplication.clipboard().text()
+        if txt:
+            self.txt_reply.setPlainText(txt)
+
+    def _validate_live(self) -> None:
+        raw = self.txt_reply.toPlainText().strip()
+        if not raw:
+            self.btn_apply.setEnabled(False)
+            self.lbl_check.setText(f"Waiting for {len(self.segments)} translated lines...")
+            self.lbl_check.setStyleSheet("color: #94A3B8; font-size: 12px;")
+            return
+        try:
+            parsed = parse_web_gemini_reply(raw, len(self.segments))
+            self.btn_apply.setEnabled(True)
+            self.lbl_check.setText(f"✓ Matched {len(parsed)} / {len(self.segments)} lines — ready to apply.")
+            self.lbl_check.setStyleSheet("color: #34D399; font-weight: 600; font-size: 12px;")
+        except ValueError as exc:
+            self.btn_apply.setEnabled(False)
+            self.lbl_check.setText(str(exc))
+            self.lbl_check.setStyleSheet("color: #FBBF24; font-size: 12px;")
+
+    def _apply_reply(self) -> None:
+        try:
+            _, warnings = apply_web_gemini_reply(
+                self.segments,
+                self.txt_reply.toPlainText(),
+                target_lang=self.target_lang,
+            )
+            self.applied_warnings = warnings
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Parse Reply", str(exc))

@@ -81,6 +81,7 @@ class DubbingTableWidget(QWidget):
     """Editable Dubbing Track with Male/Female toggles, Auto-detect all, inline text editing, single-line TTS, play, and delete."""
 
     autoDetectAllRequested = Signal()
+    webGeminiAssistRequested = Signal()
     generateSingleTTSRequested = Signal(int)
     playSegmentAudioRequested = Signal(int)
     segmentDeleted = Signal(int)
@@ -105,6 +106,16 @@ class DubbingTableWidget(QWidget):
         self.lbl_tally = QLabel("Male: 0  |  Female: 0")
         self.lbl_tally.setStyleSheet("color: #94A3B8; font-size: 12px;")
 
+        self.btn_web_gemini = QPushButton("Web Gemini Chat")
+        self.btn_web_gemini.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_web_gemini.setToolTip("Free assisted translation via gemini.google.com (Copy prompt & paste reply)")
+        self.btn_web_gemini.setStyleSheet(
+            "QPushButton { background-color: #4C1D95; color: #F8FAFC; border: 1px solid #8B5CF6; "
+            "border-radius: 6px; padding: 5px 12px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #5B21B6; }"
+        )
+        self.btn_web_gemini.clicked.connect(self.webGeminiAssistRequested)
+
         self.btn_auto_detect = QPushButton("Auto-detect all")
         self.btn_auto_detect.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_auto_detect.setStyleSheet(
@@ -118,6 +129,7 @@ class DubbingTableWidget(QWidget):
         bar.addSpacing(12)
         bar.addWidget(self.lbl_tally)
         bar.addStretch(1)
+        bar.addWidget(self.btn_web_gemini)
         bar.addWidget(self.btn_auto_detect)
         root.addLayout(bar)
 

@@ -69,7 +69,7 @@ from app.engines.translator import TranslationEngine
 from app.ui.dubbing_table import DubbingTableWidget
 from app.ui.model_manager_dialog import ModelManagerDialog
 from app.ui.preview_widget import VideoPreviewCanvas
-from app.ui.providers_dialog import ProvidersDialog
+from app.ui.providers_dialog import ProvidersDialog, WebGeminiAssistDialog
 from app.ui.window_chrome import apply_dark_titlebar, load_app_icon, load_brand_pixmap
 
 logger = logging.getLogger("dub_by_op.ui")
@@ -205,6 +205,7 @@ class MainWindow(QMainWindow):
         self.dubbing_table = DubbingTableWidget()
         self.dubbing_table.set_voices(self.project.male_voice, self.project.female_voice)
         self.dubbing_table.autoDetectAllRequested.connect(self._run_auto_detect_gender)
+        self.dubbing_table.webGeminiAssistRequested.connect(self._open_web_gemini_assist)
         self.dubbing_table.generateSingleTTSRequested.connect(self._run_single_line_tts)
         self.dubbing_table.playSegmentAudioRequested.connect(self._play_segment_audio)
         self.dubbing_table.segmentSelected.connect(self._on_segment_selected)
@@ -1056,6 +1057,9 @@ class MainWindow(QMainWindow):
         if prov == "google_translate":
             tr_ok = True
             tr_txt = "Google Translate"
+        elif prov == "web_gemini":
+            tr_ok = True
+            tr_txt = "Web Gemini Chat"
         elif prov == "offline_qwen3":
             tr_ok = self.model_manager.is_installed("qwen3-4b-gguf")
             tr_txt = "Offline Qwen3"
@@ -1111,7 +1115,7 @@ class MainWindow(QMainWindow):
 
     def _ensure_provider_ready(self) -> bool:
         prov = self.settings.active_translation_provider
-        if prov == "google_translate":
+        if prov in ("google_translate", "web_gemini"):
             return True
         if prov == "offline_qwen3":
             return self._ensure_model_ready("qwen3-4b-gguf", step_num=3, feature_name="Offline Translation")
@@ -1241,9 +1245,29 @@ class MainWindow(QMainWindow):
 
         self._start_worker(_work, lambda segs: self.dubbing_table.set_segments(segs))
 
+    def _open_web_gemini_assist(self) -> None:
+        if not self.project.segments:
+            self._show_friendly_error("No Segments Yet", "Run Step 2 (Transcribe) first before translating with Web Gemini Chat.")
+            return
+        target = str(self.cmb_tgt_lang.currentData() or "km")
+        dlg = WebGeminiAssistDialog(self.project.segments, target_lang=target, parent=self)
+        if dlg.exec():
+            self.dubbing_table.set_segments(self.project.segments)
+            if self.project.segments:
+                self.preview_original.set_sample_caption(
+                    self.project.segments[0].translated_text or self.project.segments[0].source_text
+                )
+            self._auto_save_project()
+            self._set_status("✓ Completed", "done")
+            warn_txt = f" ({dlg.applied_warnings} mixed-script warning(s))" if dlg.applied_warnings else ""
+            self._log(f"Applied Web Gemini Chat translation to {len(self.project.segments)} lines{warn_txt}.")
+
     def _run_translate(self) -> None:
         if not self.project.segments:
             self._show_friendly_error("No Segments Yet", "Run Step 2 (Transcribe) first before translating.")
+            return
+        if self.settings.active_translation_provider == "web_gemini":
+            self._open_web_gemini_assist()
             return
         if not self._ensure_provider_ready():
             return
@@ -1311,6 +1335,12 @@ class MainWindow(QMainWindow):
         if do_sep and not self._ensure_model_ready(sep_model, step_num=2, feature_name="Vocal / BGM Separation"):
             return
         if not self._ensure_model_ready(stt_model, step_num=1, feature_name="Speech-to-Text Transcription"):
+            return
+        if self.settings.active_translation_provider == "web_gemini":
+            self._show_friendly_error(
+                "Web Gemini Chat Mode",
+                "Web Gemini Chat uses copy/paste in your browser, so run Step 2 (Transcribe), click 'Web Gemini Chat' to translate, then click Step 4 (Generate Edge TTS).",
+            )
             return
         if not self._ensure_provider_ready():
             return
