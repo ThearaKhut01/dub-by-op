@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import webbrowser
-from typing import List
+from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from app.core.config import AppSettings, StoragePaths
 from app.core.key_store import KeyPoolManager, mask_api_key
+from app.core.local_server_bridge import LocalServerBridge
 from app.core.models import DubSegment
 from app.engines.translator import (
     apply_web_gemini_reply,
@@ -39,8 +40,24 @@ from app.engines.translator import (
 WEB_GEMINI_URL = "https://gemini.google.com/app"
 
 
+class _SlotLoginWorker(QThread):
+    """Background worker that launches isolated Chrome/Opera login without blocking Qt's UI thread."""
+
+    finished_login = Signal(str, bool, str)
+
+    def __init__(self, bridge: LocalServerBridge, slot_id: str, browser: str, parent=None) -> None:
+        super().__init__(parent)
+        self._bridge = bridge
+        self._slot_id = slot_id
+        self._browser = browser
+
+    def run(self) -> None:
+        ok, msg, _ = self._bridge.login_slot(self._slot_id, browser=self._browser)
+        self.finished_login.emit(self._slot_id, ok, msg)
+
+
 class ProvidersDialog(QDialog):
-    """Fixed-size dialog for Windows Credential Manager API keys, endpoints, and live key cooldown monitor."""
+    """Fixed-size dialog for API keys, 15-slot Local Web HTTP/2 accounts, and live cooldown monitor."""
 
     def __init__(
         self,
@@ -48,15 +65,19 @@ class ProvidersDialog(QDialog):
         paths: StoragePaths,
         key_pool: KeyPoolManager,
         parent=None,
+        local_server: Optional[LocalServerBridge] = None,
+        initial_page: int = 0,
     ) -> None:
         super().__init__(parent)
         self.settings = settings
         self.paths = paths
         self.key_pool = key_pool
+        self.local_server = local_server
+        self._login_worker: Optional[_SlotLoginWorker] = None
 
         self.setWindowTitle("Translation Providers — Dub by OP")
         # Fixed size prevents any window-size jumping when switching sidebar pages
-        self.setFixedSize(780, 540)
+        self.setFixedSize(820, 560)
 
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -65,29 +86,41 @@ class ProvidersDialog(QDialog):
         # Left sidebar
         self.sidebar = QListWidget()
         self.sidebar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sidebar.setFixedWidth(180)
-        self.sidebar.addItems(["Keys & endpoints", "Live Monitor"])
-        self.sidebar.setCurrentRow(0)
+        self.sidebar.setFixedWidth(185)
+        self.sidebar.addItems(["Keys & endpoints", "Web Accounts (15)", "Live Monitor"])
         self.sidebar.currentRowChanged.connect(self._switch_page)
         root.addWidget(self.sidebar)
 
         # Right stacked content
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_keys_page())
+        self.stack.addWidget(self._build_web_accounts_page())
         self.stack.addWidget(self._build_monitor_page())
         root.addWidget(self.stack, 1)
 
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
-        self._timer.timeout.connect(self._refresh_monitor)
+        self._timer.timeout.connect(self._on_tick)
         self._timer.start()
 
         self._load_provider_keys()
+        self._refresh_web_accounts()
         self._refresh_monitor()
+        start_idx = max(0, min(2, int(initial_page)))
+        self.sidebar.setCurrentRow(start_idx)
 
     def _switch_page(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
         if idx == 1:
+            self._refresh_web_accounts()
+        elif idx == 2:
+            self._refresh_monitor()
+
+    def _on_tick(self) -> None:
+        idx = self.stack.currentIndex()
+        if idx == 1:
+            self._refresh_web_accounts()
+        elif idx == 2:
             self._refresh_monitor()
 
     def _build_keys_page(self) -> QWidget:
@@ -102,6 +135,7 @@ class ProvidersDialog(QDialog):
 
         form = QFormLayout()
         self.cmb_provider = QComboBox()
+        self.cmb_provider.addItem("Local Web Gemini (15-Slot HTTP/2)", "local_web_api")
         self.cmb_provider.addItem("Google Gemini API", "gemini")
         self.cmb_provider.addItem("Web Gemini Chat (Free Copy / Paste)", "web_gemini")
         self.cmb_provider.addItem("OpenAI", "openai")
@@ -156,6 +190,194 @@ class ProvidersDialog(QDialog):
         lay.addLayout(footer)
         return page
 
+    def _build_web_accounts_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(8)
+
+        hdr_row = QHBoxLayout()
+        title = QLabel("Local Web API — 15 Isolated Account Slots")
+        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
+        self.lbl_server_status = QLabel("● Checking...")
+        self.lbl_server_status.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
+        hdr_row.addWidget(title)
+        hdr_row.addStretch(1)
+        hdr_row.addWidget(self.lbl_server_status)
+        lay.addLayout(hdr_row)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.addWidget(QLabel("Login Browser:"))
+        self.cmb_web_browser = QComboBox()
+        self.cmb_web_browser.addItem("Auto (Chrome / Opera)", "auto")
+        self.cmb_web_browser.addItem("Google Chrome", "chrome")
+        self.cmb_web_browser.addItem("Opera", "opera")
+        b_idx = self.cmb_web_browser.findData(self.settings.local_web_browser)
+        if b_idx >= 0:
+            self.cmb_web_browser.setCurrentIndex(b_idx)
+        ctrl_row.addWidget(self.cmb_web_browser)
+
+        self.btn_start_local_server = QPushButton("Start Server")
+        self.btn_start_local_server.clicked.connect(self._ensure_local_server_started)
+        ctrl_row.addWidget(self.btn_start_local_server)
+
+        btn_use_local = QPushButton("Set as Active Provider")
+        btn_use_local.setStyleSheet(
+            "QPushButton { background: #0284C7; color: #FFFFFF; border-radius: 6px; padding: 5px 12px; font-weight: 600; }"
+        )
+        btn_use_local.clicked.connect(self._activate_local_web_provider)
+        ctrl_row.addStretch(1)
+        ctrl_row.addWidget(btn_use_local)
+        lay.addLayout(ctrl_row)
+
+        self.tbl_slots = QTableWidget(0, 5)
+        self.tbl_slots.setHorizontalHeaderLabels(["Slot", "Verified Gmail", "Status", "Rot / Req", "Action"])
+        self.tbl_slots.verticalHeader().setVisible(False)
+        self.tbl_slots.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_slots.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_slots.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_slots.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_slots.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_slots.setColumnWidth(0, 108)
+        self.tbl_slots.setColumnWidth(2, 95)
+        self.tbl_slots.setColumnWidth(3, 78)
+        self.tbl_slots.setColumnWidth(4, 128)
+        lay.addWidget(self.tbl_slots, 1)
+
+        self.lbl_slot_hint = QLabel(
+            "Each slot uses an isolated temporary browser profile (deleted after login), Fernet-encrypted cookies, and duplicate-Gmail rejection."
+        )
+        self.lbl_slot_hint.setWordWrap(True)
+        self.lbl_slot_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        lay.addWidget(self.lbl_slot_hint)
+        return page
+
+    def _ensure_local_server_started(self) -> None:
+        if self.local_server is None:
+            return
+        self.local_server.start()
+        self._refresh_web_accounts()
+
+    def _activate_local_web_provider(self) -> None:
+        self.settings.active_translation_provider = "local_web_api"
+        self.settings.local_web_browser = str(self.cmb_web_browser.currentData() or "auto")
+        self.settings.save(self.paths.settings_file)
+        idx = self.cmb_provider.findData("local_web_api")
+        if idx >= 0:
+            self.cmb_provider.setCurrentIndex(idx)
+        self.lbl_slot_hint.setText("✓ Active translation provider set to Local Web Gemini (15-Slot HTTP/2).")
+        self.lbl_slot_hint.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+
+    def _refresh_web_accounts(self) -> None:
+        if not hasattr(self, "tbl_slots"):
+            return
+        if self.local_server is None:
+            self.lbl_server_status.setText("○ Server Bridge Unavailable")
+            self.tbl_slots.setRowCount(0)
+            return
+
+        status: Dict[str, Any] = self.local_server.get_status()
+        running = bool(status.get("running"))
+        active = int(status.get("active_slots", 0))
+        healthy = int(status.get("healthy_slots", 0))
+        base_url = str(status.get("base_url", "http://127.0.0.1:8000"))
+
+        if running:
+            self.lbl_server_status.setText(f"● {base_url} | Active: {active}/15 (Healthy: {healthy})")
+            self.lbl_server_status.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+            self.btn_start_local_server.setEnabled(False)
+            self.btn_start_local_server.setText("Running")
+        else:
+            self.lbl_server_status.setText(f"○ Offline | Stored Active: {active}/15")
+            self.lbl_server_status.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600;")
+            self.btn_start_local_server.setEnabled(True)
+            self.btn_start_local_server.setText("Start Server")
+
+        slots = status.get("slots") or []
+        login_busy = self._login_worker is not None and self._login_worker.isRunning()
+        self.tbl_slots.setRowCount(len(slots))
+
+        for row, info in enumerate(slots):
+            sid = str(info.get("slot_id", ""))
+            email = str(info.get("email") or "—")
+            is_active = bool(info.get("active"))
+            is_avail = bool(info.get("available"))
+            cd = float(info.get("cooldown_remaining_seconds") or 0.0)
+            rot = int(info.get("cookie_rotation_count") or 0)
+            reqs = int(info.get("request_count") or 0)
+
+            if not is_active:
+                state_txt = "Empty"
+            elif is_avail:
+                state_txt = "Ready"
+            elif cd > 0:
+                state_txt = f"Cooldown {int(cd)}s"
+            else:
+                state_txt = "Auth Needed"
+
+            self.tbl_slots.setItem(row, 0, QTableWidgetItem(sid))
+            self.tbl_slots.setItem(row, 1, QTableWidgetItem(email))
+            self.tbl_slots.setItem(row, 2, QTableWidgetItem(state_txt))
+            self.tbl_slots.setItem(row, 3, QTableWidgetItem(f"{rot} / {reqs}"))
+
+            cell = QWidget()
+            cell_lay = QHBoxLayout(cell)
+            cell_lay.setContentsMargins(2, 2, 2, 2)
+            cell_lay.setSpacing(4)
+
+            btn_login = QPushButton("Re-Login" if is_active else "Login")
+            btn_login.setEnabled(not login_busy)
+            btn_login.clicked.connect(lambda _=False, s=sid: self._start_slot_login(s))
+            cell_lay.addWidget(btn_login)
+
+            if is_active:
+                btn_rm = QPushButton("✕")
+                btn_rm.setFixedWidth(26)
+                btn_rm.setToolTip(f"Remove {sid} encrypted session")
+                btn_rm.setEnabled(not login_busy)
+                btn_rm.clicked.connect(lambda _=False, s=sid: self._remove_slot(s))
+                cell_lay.addWidget(btn_rm)
+
+            self.tbl_slots.setCellWidget(row, 4, cell)
+
+    def _start_slot_login(self, slot_id: str) -> None:
+        if self.local_server is None:
+            return
+        if self._login_worker is not None and self._login_worker.isRunning():
+            return
+        browser = str(self.cmb_web_browser.currentData() or "auto")
+        self.settings.local_web_browser = browser
+        self.settings.save(self.paths.settings_file)
+
+        self.lbl_slot_hint.setText(
+            f"Launching isolated {browser} browser for {slot_id}... Sign into Google/Gemini in the window that opens."
+        )
+        self.lbl_slot_hint.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 600;")
+
+        self._login_worker = _SlotLoginWorker(self.local_server, slot_id, browser, self)
+        self._login_worker.finished_login.connect(self._on_slot_login_done)
+        self._login_worker.start()
+        self._refresh_web_accounts()
+
+    def _on_slot_login_done(self, slot_id: str, ok: bool, message: str) -> None:
+        self._login_worker = None
+        self._refresh_web_accounts()
+        if ok:
+            self.lbl_slot_hint.setText(f"✓ {message}")
+            self.lbl_slot_hint.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+        else:
+            self.lbl_slot_hint.setText(f"✕ {message}")
+            self.lbl_slot_hint.setStyleSheet("color: #F87171; font-size: 11px; font-weight: 600;")
+            QMessageBox.warning(self, f"Slot Login Rejected — {slot_id}", message)
+
+    def _remove_slot(self, slot_id: str) -> None:
+        if self.local_server is None:
+            return
+        self.local_server.remove_slot(slot_id)
+        self.lbl_slot_hint.setText(f"Removed encrypted session for {slot_id}.")
+        self.lbl_slot_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self._refresh_web_accounts()
+
     def _build_monitor_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -184,19 +406,33 @@ class ProvidersDialog(QDialog):
 
     def _load_provider_keys(self) -> None:
         prov = self._current_provider()
-        if prov == "gemini":
+        if prov == "local_web_api":
+            self.ed_model.setText(self.settings.local_web_model)
+            self.ed_base_url.setText(self.settings.local_web_base_url)
+            self.ed_base_url.setEnabled(True)
+            self.ed_new_key.setEnabled(False)
+            self.ed_new_key.setPlaceholderText("Managed via 'Web Accounts (15)' isolated browser login — no API key needed.")
+        elif prov == "gemini":
             self.ed_model.setText(self.settings.gemini_model)
             self.ed_base_url.setEnabled(False)
+            self.ed_new_key.setEnabled(True)
+            self.ed_new_key.setPlaceholderText("Paste API key (stored securely in Windows Credential Manager)...")
         elif prov == "openai":
             self.ed_model.setText(self.settings.openai_model)
             self.ed_base_url.setEnabled(False)
+            self.ed_new_key.setEnabled(True)
+            self.ed_new_key.setPlaceholderText("Paste API key (stored securely in Windows Credential Manager)...")
         elif prov == "custom_openai":
             self.ed_model.setText(self.settings.custom_openai_model)
             self.ed_base_url.setText(self.settings.custom_openai_base_url)
             self.ed_base_url.setEnabled(True)
+            self.ed_new_key.setEnabled(True)
+            self.ed_new_key.setPlaceholderText("Paste API key (stored securely in Windows Credential Manager)...")
         else:
             self.ed_model.setText("n/a")
             self.ed_base_url.setEnabled(False)
+            self.ed_new_key.setEnabled(True)
+            self.ed_new_key.setPlaceholderText("Paste API key (stored securely in Windows Credential Manager)...")
 
         keys = self.key_pool.store.get_keys(prov)
         self.tbl_keys.setRowCount(len(keys))
@@ -222,7 +458,12 @@ class ProvidersDialog(QDialog):
     def _save_settings(self) -> None:
         prov = self._current_provider()
         self.settings.active_translation_provider = prov
-        if prov == "gemini":
+        if prov == "local_web_api":
+            self.settings.local_web_model = self.ed_model.text().strip() or "gemini-2.5-flash"
+            self.settings.local_web_base_url = self.ed_base_url.text().strip() or "http://127.0.0.1:8000"
+            if hasattr(self, "cmb_web_browser"):
+                self.settings.local_web_browser = str(self.cmb_web_browser.currentData() or "auto")
+        elif prov == "gemini":
             self.settings.gemini_model = self.ed_model.text().strip() or "gemini-3.8-flash"
         elif prov == "openai":
             self.settings.openai_model = self.ed_model.text().strip() or "gpt-4o-mini"

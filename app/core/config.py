@@ -259,6 +259,9 @@ class AppSettings:
     loudnorm_target_lufs: float = -16.0
     custom_openai_base_url: str = "https://api.openai.com/v1"
     custom_openai_model: str = "gpt-4o-mini"
+    local_web_base_url: str = "http://127.0.0.1:8000"
+    local_web_model: str = "gemini-2.5-flash"
+    local_web_browser: str = "auto"
     gemini_model: str = "gemini-3.8-flash"
     openai_model: str = "gpt-4o-mini"
     last_project_id: str = ""

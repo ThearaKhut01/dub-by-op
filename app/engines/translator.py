@@ -336,6 +336,45 @@ class TranslationEngine:
 
         return self._call_with_key_failover(provider, _invoke, explicit_keys=explicit_keys)
 
+    def _translate_local_web_api(
+        self,
+        lines: List[str],
+        target_lang: str,
+        base_url: str = "http://127.0.0.1:8000",
+        model: str = "gemini-2.5-flash",
+        strict_retry: bool = False,
+    ) -> List[str]:
+        """Send batch dubbing translation to the embedded Local Multi-Account Web HTTP/2 API Server
+        (`POST /v1/chat/completions`) without requiring any paid API key."""
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        endpoint = base_url.rstrip("/") + "/v1/chat/completions"
+        payload = {
+            "model": model or "gemini-2.5-flash",
+            "temperature": 0.2,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a professional video dubbing translator. Return valid JSON only.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        try:
+            resp = self._http_post(endpoint, payload, headers, timeout=120.0)
+        except ProviderHTTPError as exc:
+            if exc.status_code == 503:
+                raise RuntimeError(
+                    "Local Web API Server has no active logged-in account slots (or is offline). "
+                    "Open Providers → Web Accounts (15) and log into at least one slot (gemini_acc_0..gemini_acc_14)."
+                ) from exc
+            raise
+        choices = resp.get("choices") or []
+        if not choices:
+            raise ValueError(f"Local Web API returned empty choices: {resp}")
+        raw_text = str(choices[0].get("message", {}).get("content", ""))
+        return _extract_json_array(raw_text, len(lines))
+
     def _google_translate_request(self, text: str, target_lang: str) -> str:
         """Send a single POST request across Google Translate free mirrors with automatic 429 failover & backoff."""
         tl = urllib.parse.quote(target_lang)
@@ -511,6 +550,14 @@ class TranslationEngine:
         if prov == "custom_openai":
             return self._translate_openai_compat(
                 "custom_openai", lines, target_lang, custom_base_url, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys
+            )
+        if prov == "local_web_api":
+            return self._translate_local_web_api(
+                lines,
+                target_lang,
+                base_url=custom_base_url or "http://127.0.0.1:8000",
+                model=model or "gemini-2.5-flash",
+                strict_retry=strict_retry,
             )
         if prov == "google_translate":
             return self._translate_google_free(lines, target_lang)

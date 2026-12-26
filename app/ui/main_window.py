@@ -50,6 +50,7 @@ from app.core.config import (
     detect_hardware,
 )
 from app.core.key_store import KeyPoolManager
+from app.core.local_server_bridge import LocalServerBridge
 from app.core.media_utils import extract_audio_wav, probe_media
 from app.core.model_manager import ModelManager
 from app.core.models import (
@@ -107,6 +108,7 @@ class MainWindow(QMainWindow):
         project_store: ProjectStore,
         model_manager: ModelManager,
         key_pool: KeyPoolManager,
+        local_server: Optional[LocalServerBridge] = None,
     ) -> None:
         super().__init__()
         self.paths = paths
@@ -114,6 +116,11 @@ class MainWindow(QMainWindow):
         self.project_store = project_store
         self.model_manager = model_manager
         self.key_pool = key_pool
+        self.local_server = local_server or LocalServerBridge(
+            paths=paths,
+            base_url=settings.local_web_base_url,
+            default_browser=settings.local_web_browser,
+        )
         self.hardware = detect_hardware(paths.cuda_pack, force_cpu=settings.force_cpu)
 
         # Engines (lazy-loaded & managed by GLOBAL_MEMORY_REGISTRY)
@@ -1278,18 +1285,20 @@ class MainWindow(QMainWindow):
         sep_ok = self.model_manager.is_installed(self.settings.active_separator_model)
         stt_ok = self.model_manager.is_installed(self.settings.active_stt_model)
         prov = self.settings.active_translation_provider
+        tr_hint = f"Add {prov.capitalize()} key"
         if prov == "google_translate":
             tr_ok = True
-            tr_txt = "Google Translate"
         elif prov == "web_gemini":
             tr_ok = True
-            tr_txt = "Web Gemini Chat"
+        elif prov == "local_web_api":
+            active_slots = self.local_server.active_slot_count() if self.local_server else 0
+            tr_ok = active_slots > 0
+            tr_hint = "Login Web Slot"
         elif prov == "offline_qwen3":
             tr_ok = self.model_manager.is_installed("qwen3-4b-gguf")
-            tr_txt = "Offline Qwen3"
+            tr_hint = "Download Qwen3"
         else:
             tr_ok = len(self.key_pool.store.get_keys(prov)) > 0
-            tr_txt = prov.capitalize()
 
         def _fmt(name: str, ok: bool, hint: str) -> tuple[str, str]:
             if ok:
@@ -1298,7 +1307,7 @@ class MainWindow(QMainWindow):
 
         t1, s1 = _fmt("Vocals", sep_ok, "Download in Models")
         t2, s2 = _fmt("STT", stt_ok, "Download in Models")
-        t3, s3 = _fmt("Translate", tr_ok, f"Add {tr_txt} key")
+        t3, s3 = _fmt("Translate", tr_ok, tr_hint)
         self.lbl_ready_sep.setText(t1)
         self.lbl_ready_sep.setStyleSheet(s1)
         self.lbl_ready_stt.setText(t2)
@@ -1337,10 +1346,38 @@ class MainWindow(QMainWindow):
             return self.model_manager.is_installed(model_id)
         return False
 
+    def _resolve_translation_params(self, prov: str) -> tuple[str, str]:
+        if prov == "local_web_api":
+            return self.settings.local_web_model, self.settings.local_web_base_url
+        if prov == "gemini":
+            return self.settings.gemini_model, self.settings.custom_openai_base_url
+        if prov == "openai":
+            return self.settings.openai_model, "https://api.openai.com/v1"
+        return self.settings.custom_openai_model, self.settings.custom_openai_base_url
+
     def _ensure_provider_ready(self) -> bool:
         prov = self.settings.active_translation_provider
         if prov in ("google_translate", "web_gemini"):
             return True
+        if prov == "local_web_api":
+            if self.local_server is not None and not self.local_server.is_running:
+                self.local_server.start()
+            if self.local_server is not None and self.local_server.active_slot_count() > 0:
+                return True
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle(f"{APP_NAME} — Web Account Required")
+            box.setText("No active account slot is logged into the Local Web API Server.")
+            box.setInformativeText(
+                "Open Providers → Web Accounts (15) to log into at least one isolated slot (gemini_acc_0..gemini_acc_14)."
+            )
+            btn_open = box.addButton("Open Web Accounts", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() == btn_open:
+                self._open_providers_dialog(initial_page=1)
+                return self.local_server is not None and self.local_server.active_slot_count() > 0
+            return False
         if prov == "offline_qwen3":
             return self._ensure_model_ready("qwen3-4b-gguf", step_num=3, feature_name="Offline Translation")
         if self.key_pool.store.get_keys(prov):
@@ -1360,6 +1397,8 @@ class MainWindow(QMainWindow):
         if box.clickedButton() == btn_open:
             self._open_providers_dialog()
             new_prov = self.settings.active_translation_provider
+            if new_prov == "local_web_api":
+                return self.local_server is not None and self.local_server.active_slot_count() > 0
             return new_prov == "google_translate" or len(self.key_pool.store.get_keys(new_prov)) > 0
         return False
 
@@ -1497,13 +1536,7 @@ class MainWindow(QMainWindow):
             return
         prov = self.settings.active_translation_provider
         target = str(self.cmb_tgt_lang.currentData() or "km")
-        model = (
-            self.settings.gemini_model
-            if prov == "gemini"
-            else self.settings.openai_model
-            if prov == "openai"
-            else self.settings.custom_openai_model
-        )
+        model, base_url = self._resolve_translation_params(prov)
         gguf = self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf"
 
         def _work(cb):
@@ -1512,7 +1545,7 @@ class MainWindow(QMainWindow):
                 provider=prov,
                 target_lang=target,
                 model=model,
-                custom_base_url=self.settings.custom_openai_base_url,
+                custom_base_url=base_url,
                 offline_gguf_path=gguf,
                 progress_cb=cb,
             )
@@ -1581,13 +1614,7 @@ class MainWindow(QMainWindow):
         auto_gender = self.chk_auto_gender.isChecked()
         male_v, female_v = self._resolved_voices()
         prov = self.settings.active_translation_provider
-        tr_model = (
-            self.settings.gemini_model
-            if prov == "gemini"
-            else self.settings.openai_model
-            if prov == "openai"
-            else self.settings.custom_openai_model
-        )
+        tr_model, tr_base_url = self._resolve_translation_params(prov)
         gguf = self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf"
 
         def _work(cb):
@@ -1687,7 +1714,7 @@ class MainWindow(QMainWindow):
                 provider=prov,
                 target_lang=target_lang,
                 model=tr_model,
-                custom_base_url=self.settings.custom_openai_base_url,
+                custom_base_url=tr_base_url,
                 offline_gguf_path=gguf,
                 progress_cb=lambda p, m: cb(54 + int(p * 0.20), f"[3/4] {m}"),
             )
@@ -1890,19 +1917,13 @@ class MainWindow(QMainWindow):
                             female_voice=female_v,
                         )
                     prov = self.settings.active_translation_provider
-                    tr_model = (
-                        self.settings.gemini_model
-                        if prov == "gemini"
-                        else self.settings.openai_model
-                        if prov == "openai"
-                        else self.settings.custom_openai_model
-                    )
+                    tr_model, tr_base_url = self._resolve_translation_params(prov)
                     self.translator.translate_segments(
                         segs,
                         provider=prov,
                         target_lang=target_lang,
                         model=tr_model,
-                        custom_base_url=self.settings.custom_openai_base_url,
+                        custom_base_url=tr_base_url,
                         offline_gguf_path=self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf",
                     )
                     self.tts_engine.synthesize_segments(segs, ws / "dub", male_v, female_v, target_lang)
@@ -1945,8 +1966,15 @@ class MainWindow(QMainWindow):
         dlg.exec()
         self._refresh_readiness_badges()
 
-    def _open_providers_dialog(self) -> None:
-        dlg = ProvidersDialog(self.settings, self.paths, self.key_pool, self)
+    def _open_providers_dialog(self, initial_page: int = 0) -> None:
+        dlg = ProvidersDialog(
+            self.settings,
+            self.paths,
+            self.key_pool,
+            self,
+            local_server=self.local_server,
+            initial_page=initial_page,
+        )
         dlg.exec()
         self._refresh_readiness_badges()
 
@@ -1957,5 +1985,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._auto_save_project()
+        if self.local_server is not None:
+            self.local_server.stop()
         GLOBAL_MEMORY_REGISTRY.unload_all()
         super().closeEvent(event)

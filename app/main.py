@@ -18,6 +18,7 @@ from app.core.config import (
     configure_logging,
 )
 from app.core.key_store import KeyPoolManager
+from app.core.local_server_bridge import LocalServerBridge
 from app.core.model_manager import ModelManager
 from app.core.project_store import ProjectStore
 from app.ui.main_window import MainWindow
@@ -167,6 +168,12 @@ def main() -> int:
     project_store = ProjectStore(paths)
     model_manager = ModelManager(paths, settings)
     key_pool = KeyPoolManager()
+    local_server = LocalServerBridge(
+        paths=paths,
+        base_url=settings.local_web_base_url,
+        default_browser=settings.local_web_browser,
+    )
+    local_server.start()
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -181,9 +188,13 @@ def main() -> int:
         project_store=project_store,
         model_manager=model_manager,
         key_pool=key_pool,
+        local_server=local_server,
     )
     window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        local_server.stop()
 
 
 if __name__ == "__main__":
