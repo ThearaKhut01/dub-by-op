@@ -1,5 +1,5 @@
 # app/ui/model_manager_dialog.py
-"""Numbered workflow AI Model Manager dialog (1. STT -> 2. Audio & Gender -> 3. Translation -> 4. GPU Pack -> 5. Storage)."""
+"""Fluent Design 5-step AI Model Manager dialog with persistent background downloads, optional-package guards, and storage tools."""
 
 from __future__ import annotations
 
@@ -9,23 +9,50 @@ import threading
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
-    QListWidget,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
     QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    ElevatedCardWidget,
+    FluentIcon,
+    InfoBar,
+    InfoBarPosition,
+    ListWidget,
+    MessageBox,
+    PrimaryPushButton,
+    ProgressBar,
+    PushButton,
+    StrongBodyLabel,
+    SubtitleLabel,
+    ToolTipFilter,
+    ToolTipPosition,
+    isDarkTheme,
+)
 
 from app.core.config import AppSettings, HardwareProfile
 from app.core.model_manager import DownloadProgress, ModelManager, ModelSpec
+from app.ui.window_chrome import apply_dark_titlebar
+
+
+def _apply_fluent_dialog_surface(dialog: QDialog) -> None:
+    pal = dialog.palette()
+    bg = QColor("#202020") if isDarkTheme() else QColor("#F3F3F3")
+    fg = QColor("#F8FAFC") if isDarkTheme() else QColor("#1E293B")
+    pal.setColor(QPalette.ColorRole.Window, bg)
+    pal.setColor(QPalette.ColorRole.WindowText, fg)
+    dialog.setPalette(pal)
+    dialog.setAutoFillBackground(True)
+    apply_dark_titlebar(dialog)
 
 
 def missing_optional_packages(spec: ModelSpec) -> List[str]:
@@ -148,7 +175,7 @@ class ModelDownloadCoordinator(QObject):
 
 
 class ModelManagerDialog(QDialog):
-    """Numbered 5-step Model Manager with persistent background downloads, disk checks, active toggle, and delete controls."""
+    """Fluent Design 5-step Model Manager with persistent background downloads, disk checks, active toggle, and delete controls."""
 
     modelsUpdated = Signal()
 
@@ -175,27 +202,30 @@ class ModelManagerDialog(QDialog):
         self.coordinator.state_changed.connect(self._refresh_all_cards)
 
         self.setWindowTitle("Model Manager — Dub by OP")
-        self.setFixedSize(900, 620)
+        self.setFixedSize(940, 640)
+        _apply_fluent_dialog_surface(self)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(14)
 
-        # Left numbered workflow steps sidebar
-        left_col = QVBoxLayout()
-        title = QLabel("AI Models & Packs")
-        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
+        # Left navigation card
+        left_card = CardWidget(self)
+        left_card.setFixedWidth(225)
+        left_col = QVBoxLayout(left_card)
+        left_col.setContentsMargins(12, 14, 12, 12)
+        left_col.setSpacing(8)
+
+        left_col.addWidget(StrongBodyLabel("AI Models & Packs", left_card))
         hw_text = (
             f"GPU: {hardware.gpu_name}"
             if hardware.has_nvidia_gpu
             else f"CPU Mode ({hardware.cpu_count} threads)"
         )
-        hw_lbl = QLabel(hw_text)
-        hw_lbl.setStyleSheet("color: #38BDF8; font-size: 11px;")
+        left_col.addWidget(CaptionLabel(hw_text, left_card))
 
-        self.nav = QListWidget()
+        self.nav = ListWidget(left_card)
         self.nav.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.nav.setFixedWidth(210)
         self.nav.addItems(
             [
                 "1. Transcribe (STT)",
@@ -208,15 +238,11 @@ class ModelManagerDialog(QDialog):
         start_idx = max(0, min(4, int(initial_step) - 1))
         self.nav.setCurrentRow(start_idx)
         self.nav.currentRowChanged.connect(self._on_step_changed)
-
-        left_col.addWidget(title)
-        left_col.addWidget(hw_lbl)
-        left_col.addSpacing(6)
         left_col.addWidget(self.nav, 1)
-        root.addLayout(left_col)
+        root.addWidget(left_card)
 
         # Right stacked workflow pages
-        self.stack = QStackedWidget()
+        self.stack = QStackedWidget(self)
         for step_num in (1, 2, 3, 4):
             self.stack.addWidget(self._build_step_page(step_num))
         self.storage_page = self._build_storage_page()
@@ -235,28 +261,27 @@ class ModelManagerDialog(QDialog):
             self._refresh_storage_page()
 
     def _build_step_page(self, step_num: int) -> QWidget:
-        scroll = QScrollArea()
+        scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
         container = QWidget()
+        container.setStyleSheet("background: transparent;")
         lay = QVBoxLayout(container)
         lay.setContentsMargins(4, 4, 8, 4)
-        lay.setSpacing(10)
+        lay.setSpacing(12)
 
         headers = {
             1: ("Step 1 — Speech-to-Text (STT)", "Download SenseVoiceSmall (~229 MB) or Faster-Whisper sizes on demand."),
             2: ("Step 2 — Vocal Separation & Voice Gender", "MDX-Net ONNX (~64 MB) + ECAPA-TDNN (~59 MB) or Wav2Vec2-XLSR-53 (~1.2 GB)."),
-            3: ("Step 3 — Optional Offline Translation", "Online APIs (Gemini/OpenAI/Google) require 0 MB. Download Qwen3 4B GGUF only for offline use."),
+            3: ("Step 3 — Optional Offline Translation", "Online APIs (Local Web 15-Slot / Gemini / OpenAI / Google) require 0 MB. Download Qwen3 4B GGUF only for offline use."),
             4: ("Step 4 — Optional NVIDIA CUDA Pack", "Not required on CPU-only PCs. Install only on NVIDIA GPUs for CUDA acceleration."),
         }
         h_title, h_sub = headers[step_num]
-        lbl_h = QLabel(h_title)
-        lbl_h.setStyleSheet("font-size: 16px; font-weight: 700; color: #F8FAFC;")
-        lbl_s = QLabel(h_sub)
-        lbl_s.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        lay.addWidget(SubtitleLabel(h_title, container))
+        lbl_s = CaptionLabel(h_sub, container)
         lbl_s.setWordWrap(True)
-        lay.addWidget(lbl_h)
         lay.addWidget(lbl_s)
 
         specs = self.manager.catalog(step=step_num)
@@ -268,22 +293,13 @@ class ModelManagerDialog(QDialog):
                 self._create_section_group(
                     "Vocal Separation (Vocals / BGM)",
                     "Choose 1 active vocal separator to isolate clean speech from music & SFX.",
-                    "#38BDF8",
                     sep_specs,
                 )
             )
-
-            divider = QFrame()
-            divider.setFrameShape(QFrame.Shape.HLine)
-            divider.setFixedHeight(2)
-            divider.setStyleSheet("background-color: #334155; border: none; margin: 6px 0px;")
-            lay.addWidget(divider)
-
             lay.addWidget(
                 self._create_section_group(
                     "Voice Gender Classification (Male / Female)",
                     "Choose 1 active gender model for automatic Male / Female voice detection.",
-                    "#F472B6",
                     gen_specs,
                 )
             )
@@ -299,86 +315,61 @@ class ModelManagerDialog(QDialog):
         self,
         title: str,
         subtitle: str,
-        accent_hex: str,
         specs: list[ModelSpec],
-    ) -> QFrame:
-        group = QFrame()
-        group.setObjectName("modelSectionGroup")
-        group.setStyleSheet(
-            f"QFrame#modelSectionGroup {{ "
-            f"background-color: #0B1324; "
-            f"border: 1px solid #334155; "
-            f"border-left: 3px solid {accent_hex}; "
-            f"border-radius: 10px; "
-            f"}}"
-        )
+    ) -> ElevatedCardWidget:
+        group = ElevatedCardWidget(self)
         g_lay = QVBoxLayout(group)
-        g_lay.setContentsMargins(12, 10, 12, 12)
-        g_lay.setSpacing(8)
+        g_lay.setContentsMargins(16, 14, 16, 16)
+        g_lay.setSpacing(10)
 
-        lbl_t = QLabel(title)
-        lbl_t.setStyleSheet(f"color: {accent_hex}; font-size: 13px; font-weight: 700; border: none; background: transparent;")
-        lbl_sub = QLabel(subtitle)
-        lbl_sub.setStyleSheet("color: #94A3B8; font-size: 11px; border: none; background: transparent;")
+        g_lay.addWidget(StrongBodyLabel(title, group))
+        lbl_sub = CaptionLabel(subtitle, group)
         lbl_sub.setWordWrap(True)
-        g_lay.addWidget(lbl_t)
         g_lay.addWidget(lbl_sub)
 
         for spec in specs:
             g_lay.addWidget(self._create_model_card(spec))
         return group
 
-    def _create_model_card(self, spec: ModelSpec) -> QFrame:
-        card = QFrame()
-        card.setStyleSheet(
-            "QFrame { background-color: #111827; border: 1px solid #1F2937; border-radius: 8px; }"
-        )
+    def _create_model_card(self, spec: ModelSpec) -> CardWidget:
+        card = CardWidget(self)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
 
         top = QHBoxLayout()
         badge = " ★ Recommended" if spec.recommended else ""
-        lbl_name = QLabel(f"{spec.name}{badge}")
-        lbl_name.setStyleSheet("font-weight: 700; color: #F8FAFC; font-size: 13px; border: none;")
-        lbl_meta = QLabel(f"{spec.engine}  •  ~{spec.size_mb} MB")
-        lbl_meta.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
-        top.addWidget(lbl_name)
+        top.addWidget(StrongBodyLabel(f"{spec.name}{badge}", card))
         top.addStretch(1)
-        top.addWidget(lbl_meta)
+        top.addWidget(CaptionLabel(f"{spec.engine}  •  ~{spec.size_mb} MB", card))
         lay.addLayout(top)
 
-        lbl_desc = QLabel(spec.description)
+        lbl_desc = BodyLabel(spec.description, card)
         lbl_desc.setWordWrap(True)
-        lbl_desc.setStyleSheet("color: #94A3B8; font-size: 12px; border: none;")
         lay.addWidget(lbl_desc)
 
-        bar = QProgressBar()
+        bar = ProgressBar(card)
         bar.setRange(0, 100)
         bar.setValue(0)
         bar.setVisible(False)
-        bar.setFixedHeight(14)
         lay.addWidget(bar)
 
         btn_row = QHBoxLayout()
-        lbl_status = QLabel("Not installed")
-        lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+        btn_row.setSpacing(8)
+        lbl_status = CaptionLabel("Not installed", card)
 
-        btn_dl = QPushButton("Download")
-        btn_dl.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_dl.clicked.connect(lambda _=False, mid=spec.id: self._start_or_cancel_download(mid))
-
-        btn_active = QPushButton("Set Active")
-        btn_active.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_active = PrimaryPushButton(FluentIcon.CHECKBOX, "Set Active", card)
         btn_active.clicked.connect(lambda _=False, mid=spec.id: self._set_active(mid))
 
-        btn_del = QPushButton("Delete")
-        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_del.setStyleSheet("QPushButton { background: #3F1D2B; color: #FDA4AF; border: 1px solid #881337; border-radius: 5px; padding: 4px 10px; }")
+        btn_dl = PushButton(FluentIcon.DOWNLOAD, "Download", card)
+        btn_dl.setToolTip("Download or verify model weights (runs in background if dialog is closed)")
+        btn_dl.installEventFilter(ToolTipFilter(btn_dl, 300, ToolTipPosition.TOP))
+        btn_dl.clicked.connect(lambda _=False, mid=spec.id: self._start_or_cancel_download(mid))
+
+        btn_del = PushButton(FluentIcon.DELETE, "Delete", card)
         btn_del.clicked.connect(lambda _=False, mid=spec.id: self._delete_model(mid))
 
-        btn_row.addWidget(lbl_status)
-        btn_row.addStretch(1)
+        btn_row.addWidget(lbl_status, 1)
         btn_row.addWidget(btn_active)
         btn_row.addWidget(btn_dl)
         btn_row.addWidget(btn_del)
@@ -394,37 +385,35 @@ class ModelManagerDialog(QDialog):
         return card
 
     def _build_storage_page(self) -> QWidget:
-        w = QWidget()
-        lay = QVBoxLayout(w)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setSpacing(10)
+        page = ElevatedCardWidget(self)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
 
-        lbl_h = QLabel("Step 5 — Storage & Cache")
-        lbl_h.setStyleSheet("font-size: 16px; font-weight: 700; color: #F8FAFC;")
-        lbl_root = QLabel(f"Storage Root: {self.manager.paths.root}")
-        lbl_root.setStyleSheet("color: #38BDF8; font-size: 12px;")
+        lay.addWidget(SubtitleLabel("Step 5 — Storage & Cache", page))
+        lbl_root = CaptionLabel(f"Storage Root: {self.manager.paths.root}", page)
         lbl_root.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(lbl_root)
 
-        self.lbl_storage_stats = QLabel("")
-        self.lbl_storage_stats.setStyleSheet(
-            "background: #111827; border: 1px solid #1F2937; border-radius: 8px; padding: 14px; color: #E2E8F0; font-size: 13px;"
-        )
+        stats_card = CardWidget(page)
+        sc_lay = QVBoxLayout(stats_card)
+        sc_lay.setContentsMargins(16, 16, 16, 16)
+        self.lbl_storage_stats = BodyLabel("", stats_card)
+        sc_lay.addWidget(self.lbl_storage_stats)
+        lay.addWidget(stats_card)
 
         btns = QHBoxLayout()
-        btn_clear_tts = QPushButton("Clear TTS Cache")
+        btns.setSpacing(8)
+        btn_clear_tts = PushButton(FluentIcon.DELETE, "Clear TTS Cache", page)
         btn_clear_tts.clicked.connect(self._clear_tts_cache)
-        btn_open_dir = QPushButton("Open Storage Folder")
+        btn_open_dir = PrimaryPushButton(FluentIcon.FOLDER, "Open Storage Folder", page)
         btn_open_dir.clicked.connect(self._open_storage_folder)
         btns.addWidget(btn_clear_tts)
         btns.addWidget(btn_open_dir)
         btns.addStretch(1)
-
-        lay.addWidget(lbl_h)
-        lay.addWidget(lbl_root)
-        lay.addWidget(self.lbl_storage_stats)
         lay.addLayout(btns)
         lay.addStretch(1)
-        return w
+        return page
 
     def _is_active_model(self, spec: ModelSpec) -> bool:
         if spec.category == "stt":
@@ -447,11 +436,11 @@ class ModelManagerDialog(QDialog):
             downloading = self.coordinator.is_downloading(spec.id)
             missing_pkgs = missing_optional_packages(spec)
 
-            lbl_status: QLabel = widgets["status"]  # type: ignore
-            bar: QProgressBar = widgets["bar"]  # type: ignore
-            btn_dl: QPushButton = widgets["dl"]  # type: ignore
-            btn_active: QPushButton = widgets["active"]  # type: ignore
-            btn_del: QPushButton = widgets["del"]  # type: ignore
+            lbl_status: CaptionLabel = widgets["status"]  # type: ignore
+            bar: ProgressBar = widgets["bar"]  # type: ignore
+            btn_dl: PushButton = widgets["dl"]  # type: ignore
+            btn_active: PrimaryPushButton = widgets["active"]  # type: ignore
+            btn_del: PushButton = widgets["del"]  # type: ignore
 
             if downloading:
                 bar.setVisible(True)
@@ -463,10 +452,9 @@ class ModelManagerDialog(QDialog):
                     lbl_status.setText(
                         f"Downloading {last_prog.file_name} ({last_prog.file_index}/{last_prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({last_prog.percent}%)"
                     )
-                    lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
                 else:
                     lbl_status.setText("Downloading in background...")
-                    lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
+                btn_dl.setIcon(FluentIcon.CLOSE)
                 btn_dl.setText("Cancel")
                 btn_active.setEnabled(False)
                 btn_del.setEnabled(False)
@@ -478,14 +466,9 @@ class ModelManagerDialog(QDialog):
                     lbl_status.setText(
                         f"{'ACTIVE • ' if active else ''}Installed ({size_mb:.1f} MB) • Requires {req_txt}"
                     )
-                    lbl_status.setStyleSheet("color: #FBBF24; font-size: 11px; border: none;")
                 else:
                     lbl_status.setText(f"{'ACTIVE • ' if active else ''}Installed ({size_mb:.1f} MB)")
-                    lbl_status.setStyleSheet(
-                        "color: #34D399; font-weight: 700; font-size: 11px; border: none;"
-                        if active
-                        else "color: #60A5FA; font-size: 11px; border: none;"
-                    )
+                btn_dl.setIcon(FluentIcon.SYNC)
                 btn_dl.setText("Re-verify")
                 btn_active.setVisible(spec.category != "cuda_pack")
                 btn_active.setEnabled(not active)
@@ -496,10 +479,9 @@ class ModelManagerDialog(QDialog):
                 if missing_pkgs:
                     req_txt = " + ".join(missing_pkgs)
                     lbl_status.setText(f"Optional • Requires {req_txt} (not in Lite build)")
-                    lbl_status.setStyleSheet("color: #FBBF24; font-size: 11px; border: none;")
                 else:
                     lbl_status.setText("Not downloaded")
-                    lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+                btn_dl.setIcon(FluentIcon.DOWNLOAD)
                 btn_dl.setText("Download")
                 btn_active.setVisible(spec.category != "cuda_pack")
                 btn_active.setEnabled(False)
@@ -531,28 +513,32 @@ class ModelManagerDialog(QDialog):
         missing_pkgs = missing_optional_packages(spec)
         if missing_pkgs:
             req_txt = ", ".join(missing_pkgs)
-            ans = QMessageBox.question(
-                self,
+            box = MessageBox(
                 "Optional Runtime Not Installed",
                 f"{spec.name} requires optional package(s): {req_txt}, which are not installed in this ONNX-First Lite build.\n\n"
                 "Recommended: use the ★ Recommended ONNX model instead.\n\n"
                 "Download the model weights anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                self,
             )
-            if ans != QMessageBox.StandardButton.Yes:
+            box.yesButton.setText("Download Anyway")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
                 return
+
         ok_space, free_mb = self.manager.check_disk_space(spec.size_mb)
         if not ok_space:
-            QMessageBox.warning(
-                self,
+            box = MessageBox(
                 "Low Disk Space",
                 f"{spec.name} requires ~{spec.size_mb} MB (+256 MB buffer), but only {free_mb} MB is free.",
+                self,
             )
+            box.cancelButton.hide()
+            box.yesButton.setText("OK")
+            box.exec()
             return
 
         widgets = self._card_widgets[model_id]
-        bar: QProgressBar = widgets["bar"]  # type: ignore
+        bar: ProgressBar = widgets["bar"]  # type: ignore
         bar.setVisible(True)
         bar.setValue(0)
 
@@ -563,8 +549,8 @@ class ModelManagerDialog(QDialog):
         widgets = self._card_widgets.get(prog.model_id)
         if not widgets:
             return
-        bar: QProgressBar = widgets["bar"]  # type: ignore
-        lbl: QLabel = widgets["status"]  # type: ignore
+        bar: ProgressBar = widgets["bar"]  # type: ignore
+        lbl: CaptionLabel = widgets["status"]  # type: ignore
         bar.setVisible(True)
         bar.setValue(prog.percent)
         mb_done = prog.bytes_downloaded / (1024 * 1024)
@@ -572,7 +558,6 @@ class ModelManagerDialog(QDialog):
         lbl.setText(
             f"Downloading {prog.file_name} ({prog.file_index}/{prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({prog.percent}%)"
         )
-        lbl.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
 
     def _on_download_finished(self, model_id: str) -> None:
         widgets = self._card_widgets.get(model_id)
@@ -580,6 +565,13 @@ class ModelManagerDialog(QDialog):
             widgets["bar"].setVisible(False)
         self._refresh_all_cards()
         self.modelsUpdated.emit()
+        InfoBar.success(
+            "Download Complete",
+            f"Model '{model_id}' is installed and ready.",
+            duration=2500,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _on_download_failed(self, model_id: str, error: str) -> None:
         widgets = self._card_widgets.get(model_id)
@@ -601,12 +593,10 @@ class ModelManagerDialog(QDialog):
                 pass
 
     def done(self, result: int) -> None:
-        # Detach UI slots only -- keep background downloads running inside coordinator!
         self._disconnect_coordinator()
         super().done(result)
 
     def closeEvent(self, event) -> None:
-        # Closing the dialog never stops background model downloads
         self._disconnect_coordinator()
         super().closeEvent(event)
 
@@ -616,26 +606,43 @@ class ModelManagerDialog(QDialog):
             missing_pkgs = missing_optional_packages(spec)
             if missing_pkgs:
                 req_txt = " + ".join(missing_pkgs)
-                QMessageBox.warning(
-                    self,
+                box = MessageBox(
                     "Optional Package Required",
                     f"{spec.name} cannot be activated because optional package(s) ({req_txt}) are not installed in this Lite build.\n\n"
                     "Please click 'Set Active' on the ★ Recommended ONNX model instead, or run the Full PyTorch build.",
+                    self,
                 )
+                box.cancelButton.hide()
+                box.yesButton.setText("OK")
+                box.exec()
                 return
         self.manager.select_active_model(model_id)
         self._refresh_all_cards()
         self.modelsUpdated.emit()
+        InfoBar.success(
+            "Model Activated",
+            f"Active model switched to '{model_id}'.",
+            duration=2000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _delete_model(self, model_id: str) -> None:
         self.manager.delete_model(model_id)
         self._refresh_all_cards()
         self.modelsUpdated.emit()
+        InfoBar.warning("Model Deleted", f"Removed weights for '{model_id}'.", duration=2000, parent=self)
 
     def _clear_tts_cache(self) -> None:
         removed = self.manager.clear_tts_cache()
         self._refresh_storage_page()
-        QMessageBox.information(self, "Cache Cleared", f"Freed {removed / (1024 * 1024):.2f} MB from TTS cache.")
+        InfoBar.success(
+            "Cache Cleared",
+            f"Freed {removed / (1024 * 1024):.2f} MB from TTS cache.",
+            duration=3000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _open_storage_folder(self) -> None:
         if os.name == "nt":

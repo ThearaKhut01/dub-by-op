@@ -472,10 +472,20 @@ def build_export_filter_graph(
         filters.append(f"[{current_v}][sp_vid]overlay=x={sx}+({sw}-w)/2:y={sy}+({sh}-h)/2:shortest=1[v_sponsor]")
         current_v = "v_sponsor"
 
-    # --- 6. Khmer-Safe ASS Captions & Brand Custom Text (libass shaping=complex) ---
+    # --- 6. Khmer-Safe ASS Captions & Brand Custom Text (libass shaping=complex + bundled Khmer fontsdir) ---
     if ass_path is not None and (design.captions.enabled or (design.text_overlay.enabled and design.text_overlay.text.strip())):
         esc_ass = escape_ffmpeg_filter_path(ass_path)
-        filters.append(f"[{current_v}]ass='{esc_ass}':shaping=complex[v_out]")
+        import sys as _sys
+        if getattr(_sys, "frozen", False):
+            _base = Path(getattr(_sys, "_MEIPASS", Path(_sys.executable).parent))
+            fonts_dir = _base / "app" / "assets" / "fonts"
+        else:
+            fonts_dir = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+        if fonts_dir.is_dir() and any(fonts_dir.glob("*.ttf")):
+            esc_fonts = escape_ffmpeg_filter_path(fonts_dir)
+            filters.append(f"[{current_v}]ass='{esc_ass}':fontsdir='{esc_fonts}':shaping=complex[v_out]")
+        else:
+            filters.append(f"[{current_v}]ass='{esc_ass}':shaping=complex[v_out]")
         current_v = "v_out"
 
     # --- 7. Audio Composition: Dubbed Clips + BGM Sidechain Ducking + -16 LUFS Loudnorm ---

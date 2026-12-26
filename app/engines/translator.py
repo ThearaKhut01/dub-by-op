@@ -371,6 +371,11 @@ class TranslationEngine:
                 return _extract_json_array(raw_text, len(lines))
             except ProviderHTTPError as exc:
                 last_err = exc
+                if exc.status_code == 401:
+                    raise RuntimeError(
+                        "Your Local Web Gemini session expired (HTTP 401). "
+                        "Open Providers → Web Accounts (15) and click 'Re-Login' on your active slot (e.g. gemini_acc_0) to refresh cookies."
+                    ) from exc
                 if exc.status_code == 503 and "no active" in str(exc).lower():
                     raise RuntimeError(
                         "Local Web API Server has no active logged-in account slots (or is offline). "

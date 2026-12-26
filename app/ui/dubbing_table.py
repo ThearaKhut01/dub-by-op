@@ -1,43 +1,40 @@
 # app/ui/dubbing_table.py
-"""Dubbing Track segment editor with clean 2-button Male (sky blue) | Female (pink) toggle, Auto-detect all, inline edit, single-line TTS, and Delete."""
+"""Dubbing Track segment editor using PySide6-Fluent-Widgets (TableWidget, TogglePushButton, FluentIcon, ToolTipFilter)."""
 
 from __future__ import annotations
 
 from typing import List
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QPushButton,
-    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import (
+    CaptionLabel,
+    FluentIcon,
+    PrimaryPushButton,
+    PushButton,
+    StrongBodyLabel,
+    TableWidget,
+    TogglePushButton,
+    ToolButton,
+    ToolTipFilter,
+    ToolTipPosition,
+    TransparentToolButton,
+)
 
 from app.core.models import DubSegment, VoiceCatalog
-
-MALE_ACTIVE_STYLE = (
-    "QPushButton { background-color: #0284C7; color: #FFFFFF; border: 1px solid #38BDF8; "
-    "border-radius: 4px; font-weight: 700; padding: 3px 8px; }"
-)
-FEMALE_ACTIVE_STYLE = (
-    "QPushButton { background-color: #DB2777; color: #FFFFFF; border: 1px solid #F472B6; "
-    "border-radius: 4px; font-weight: 700; padding: 3px 8px; }"
-)
-INACTIVE_TOGGLE_STYLE = (
-    "QPushButton { background-color: #1E293B; color: #94A3B8; border: 1px solid #334155; "
-    "border-radius: 4px; padding: 3px 8px; } "
-    "QPushButton:hover { background-color: #334155; color: #E2E8F0; }"
-)
+from app.ui.window_chrome import get_preferred_khmer_font
 
 
 class GenderToggleWidget(QWidget):
-    """Clean 2-button Male (sky blue) | Female (pink) toggle per segment row."""
+    """Clean 2-button Male | Female Fluent toggle per segment row."""
 
     genderChanged = Signal(str)
 
@@ -48,37 +45,38 @@ class GenderToggleWidget(QWidget):
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setSpacing(4)
 
-        self.btn_male = QPushButton("Male")
-        self.btn_female = QPushButton("Female")
-        self.btn_male.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_female.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_male.setFixedHeight(26)
-        self.btn_female.setFixedHeight(26)
+        self.btn_male = TogglePushButton("Male", self)
+        self.btn_female = TogglePushButton("Female", self)
+        self.btn_male.setFixedHeight(28)
+        self.btn_female.setFixedHeight(28)
 
         lay.addWidget(self.btn_male)
         lay.addWidget(self.btn_female)
 
         self.btn_male.clicked.connect(lambda: self._select("male"))
         self.btn_female.clicked.connect(lambda: self._select("female"))
-        self._apply_styles()
+        self._apply_state()
 
     def _select(self, g: str) -> None:
         if g != self._gender:
             self._gender = g
-            self._apply_styles()
+            self._apply_state()
             self.genderChanged.emit(g)
-
-    def _apply_styles(self) -> None:
-        if self._gender == "male":
-            self.btn_male.setStyleSheet(MALE_ACTIVE_STYLE)
-            self.btn_female.setStyleSheet(INACTIVE_TOGGLE_STYLE)
         else:
-            self.btn_male.setStyleSheet(INACTIVE_TOGGLE_STYLE)
-            self.btn_female.setStyleSheet(FEMALE_ACTIVE_STYLE)
+            self._apply_state()
+
+    def _apply_state(self) -> None:
+        self.btn_male.blockSignals(True)
+        self.btn_female.blockSignals(True)
+        self.btn_male.setChecked(self._gender == "male")
+        self.btn_female.setChecked(self._gender == "female")
+        self.btn_male.blockSignals(False)
+        self.btn_female.blockSignals(False)
 
 
 class DubbingTableWidget(QWidget):
-    """Editable Dubbing Track with Male/Female toggles, Auto-detect all, inline text editing, single-line TTS, play, and delete."""
+    """Editable Dubbing Track with Fluent TableWidget, Male/Female toggles, Auto-detect all,
+    inline text editing, single-line TTS, play, and delete."""
 
     autoDetectAllRequested = Signal()
     webGeminiAssistRequested = Signal()
@@ -97,48 +95,41 @@ class DubbingTableWidget(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(6)
+        root.setSpacing(8)
 
         # Header bar
         bar = QHBoxLayout()
-        self.lbl_summary = QLabel("Dubbing Track — 0 segments")
-        self.lbl_summary.setStyleSheet("font-weight: 700; color: #E2E8F0; font-size: 13px;")
-        self.lbl_tally = QLabel("Male: 0  |  Female: 0")
-        self.lbl_tally.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        bar.setSpacing(10)
+        self.lbl_summary = StrongBodyLabel("Dubbing Track — 0 segments", self)
+        self.lbl_tally = CaptionLabel("Male: 0  |  Female: 0", self)
 
-        self.btn_web_gemini = QPushButton("Web Gemini Chat")
-        self.btn_web_gemini.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_web_gemini = PushButton(FluentIcon.CHAT, "Web Gemini Chat", self)
         self.btn_web_gemini.setToolTip("Free assisted translation via gemini.google.com (Copy prompt & paste reply)")
-        self.btn_web_gemini.setStyleSheet(
-            "QPushButton { background-color: #4C1D95; color: #F8FAFC; border: 1px solid #8B5CF6; "
-            "border-radius: 6px; padding: 5px 12px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #5B21B6; }"
-        )
+        self.btn_web_gemini.installEventFilter(ToolTipFilter(self.btn_web_gemini, 300, ToolTipPosition.TOP))
         self.btn_web_gemini.clicked.connect(self.webGeminiAssistRequested)
 
-        self.btn_auto_detect = QPushButton("Auto-detect all")
-        self.btn_auto_detect.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_auto_detect.setStyleSheet(
-            "QPushButton { background-color: #0369A1; color: #F8FAFC; border: 1px solid #38BDF8; "
-            "border-radius: 6px; padding: 5px 12px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #0284C7; }"
-        )
+        self.btn_auto_detect = PrimaryPushButton(FluentIcon.PEOPLE, "Auto-detect all", self)
+        self.btn_auto_detect.setToolTip("Run voice gender detection across all subtitle segments")
+        self.btn_auto_detect.installEventFilter(ToolTipFilter(self.btn_auto_detect, 300, ToolTipPosition.TOP))
         self.btn_auto_detect.clicked.connect(self.autoDetectAllRequested)
 
         bar.addWidget(self.lbl_summary)
-        bar.addSpacing(12)
+        bar.addSpacing(8)
         bar.addWidget(self.lbl_tally)
         bar.addStretch(1)
         bar.addWidget(self.btn_web_gemini)
         bar.addWidget(self.btn_auto_detect)
         root.addLayout(bar)
 
-        # Table
-        self.table = QTableWidget(0, 6, self)
+        # Fluent TableWidget
+        self.table = TableWidget(self)
+        self.table.setColumnCount(6)
+        self.table.setRowCount(0)
+        self.table.setBorderVisible(True)
+        self.table.setBorderRadius(8)
         self.table.setHorizontalHeaderLabels(["#", "Time", "Voice (M / F)", "Source", "Dubbed Text", "Actions"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(True)
 
         hdr = self.table.horizontalHeader()
@@ -148,10 +139,10 @@ class DubbingTableWidget(QWidget):
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 38)
-        self.table.setColumnWidth(1, 118)
-        self.table.setColumnWidth(2, 134)
-        self.table.setColumnWidth(5, 192)
+        self.table.setColumnWidth(0, 42)
+        self.table.setColumnWidth(1, 122)
+        self.table.setColumnWidth(2, 146)
+        self.table.setColumnWidth(5, 168)
 
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.cellClicked.connect(lambda r, _c: self.segmentSelected.emit(r))
@@ -169,9 +160,11 @@ class DubbingTableWidget(QWidget):
         self._populating = True
         try:
             self.table.setRowCount(len(self._segments))
+            khmer_font = QFont(get_preferred_khmer_font(), 11)
+            source_font = QFont("Segoe UI", 10)
             for row, seg in enumerate(self._segments):
                 seg.index = row
-                self.table.setRowHeight(row, 44)
+                self.table.setRowHeight(row, 54)
 
                 # Col 0: #
                 idx_item = QTableWidgetItem(str(row + 1))
@@ -182,59 +175,57 @@ class DubbingTableWidget(QWidget):
                 # Col 1: Time
                 t_item = QTableWidgetItem(f"{seg.start:.2f}s → {seg.end:.2f}s")
                 t_item.setFlags(t_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                t_item.setToolTip(f"Duration: {seg.duration:.2f}s | Gender source: {seg.gender_source} ({seg.gender_confidence:.0%})")
+                t_item.setToolTip(
+                    f"Duration: {seg.duration:.2f}s | Gender source: {seg.gender_source} ({seg.gender_confidence:.0%})"
+                )
                 self.table.setItem(row, 1, t_item)
 
-                # Col 2: Clean 2-button Male | Female toggle
+                # Col 2: Fluent Male | Female toggle
                 toggle = GenderToggleWidget(seg.gender, self.table)
                 toggle.genderChanged.connect(lambda g, r=row: self._on_gender_toggled(r, g))
                 self.table.setCellWidget(row, 2, toggle)
 
                 # Col 3: Source Text
                 src_item = QTableWidgetItem(seg.source_text)
+                src_item.setFont(source_font)
                 self.table.setItem(row, 3, src_item)
 
-                # Col 4: Dubbed / Translated Text
+                # Col 4: Dubbed / Translated Text (crisp Khmer font sizing)
                 tr_item = QTableWidgetItem(seg.translated_text)
+                tr_item.setFont(khmer_font)
                 if seg.leak_warning:
-                    tr_item.setBackground(QColor("#78350F"))
+                    tr_item.setBackground(QColor(180, 83, 9, 95))
                     tr_item.setToolTip(seg.leak_warning)
                 elif seg.tts_status == "ok":
-                    tr_item.setForeground(QColor("#E2E8F0"))
                     tr_item.setToolTip(f"TTS Ready ({seg.audio_duration:.2f}s) — {seg.voice_id}")
                 elif seg.tts_status == "error":
-                    tr_item.setBackground(QColor("#7F1D1D"))
+                    tr_item.setBackground(QColor(185, 28, 28, 95))
                     tr_item.setToolTip(seg.error_message)
                 self.table.setItem(row, 4, tr_item)
 
-                # Col 5: Actions (Generate TTS, Play, Delete)
+                # Col 5: Fluent Actions (Generate TTS, Play, Delete)
                 act_w = QWidget(self.table)
                 act_l = QHBoxLayout(act_w)
                 act_l.setContentsMargins(2, 2, 2, 2)
                 act_l.setSpacing(4)
 
-                btn_tts = QPushButton("Generate TTS")
-                btn_tts.setFixedHeight(26)
-                btn_tts.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_tts.setStyleSheet(
-                    "QPushButton { background: #1E293B; color: #38BDF8; border: 1px solid #334155; border-radius: 4px; padding: 2px 6px; font-size: 11px; }"
-                    "QPushButton:hover { background: #334155; }"
-                )
+                btn_tts = PushButton(FluentIcon.MICROPHONE, "TTS", act_w)
+                btn_tts.setFixedHeight(28)
+                btn_tts.setToolTip("Generate Edge TTS for this line")
+                btn_tts.installEventFilter(ToolTipFilter(btn_tts, 300, ToolTipPosition.TOP))
                 btn_tts.clicked.connect(lambda _=False, r=row: self.generateSingleTTSRequested.emit(r))
 
-                btn_play = QPushButton("▶")
-                btn_play.setFixedSize(26, 26)
+                btn_play = ToolButton(FluentIcon.PLAY, act_w)
+                btn_play.setFixedSize(28, 28)
                 btn_play.setEnabled(bool(seg.audio_path))
                 btn_play.setToolTip("Play dubbed clip")
+                btn_play.installEventFilter(ToolTipFilter(btn_play, 300, ToolTipPosition.TOP))
                 btn_play.clicked.connect(lambda _=False, r=row: self.playSegmentAudioRequested.emit(r))
 
-                btn_del = QPushButton("Delete")
-                btn_del.setFixedHeight(26)
-                btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn_del.setStyleSheet(
-                    "QPushButton { background: #3F1D2B; color: #FDA4AF; border: 1px solid #881337; border-radius: 4px; padding: 2px 6px; font-size: 11px; }"
-                    "QPushButton:hover { background: #881337; color: #FFFFFF; }"
-                )
+                btn_del = TransparentToolButton(FluentIcon.DELETE, act_w)
+                btn_del.setFixedSize(28, 28)
+                btn_del.setToolTip("Delete segment")
+                btn_del.installEventFilter(ToolTipFilter(btn_del, 300, ToolTipPosition.TOP))
                 btn_del.clicked.connect(lambda _=False, r=row: self._delete_row(r))
 
                 act_l.addWidget(btn_tts)

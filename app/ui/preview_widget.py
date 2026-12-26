@@ -30,11 +30,18 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsView,
     QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QSlider,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    CaptionLabel,
+    FluentIcon,
+    PushButton,
+    Slider,
+    StrongBodyLabel,
+    ToolButton,
+    ToolTipFilter,
+    ToolTipPosition,
 )
 
 from app.core.media_utils import extract_video_frame_rgb
@@ -384,10 +391,8 @@ class VideoPreviewCanvas(QWidget):
         root.setSpacing(6)
 
         header = QHBoxLayout()
-        self.lbl_title = QLabel(title)
-        self.lbl_title.setStyleSheet("font-weight: 700; color: #E2E8F0; font-size: 13px;")
-        self.lbl_dim = QLabel("1280×720")
-        self.lbl_dim.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.lbl_title = StrongBodyLabel(title, self)
+        self.lbl_dim = CaptionLabel("1280×720", self)
         header.addWidget(self.lbl_title)
         header.addStretch(1)
         header.addWidget(self.lbl_dim)
@@ -427,20 +432,30 @@ class VideoPreviewCanvas(QWidget):
 
         self.layers["blur_box"].set_blur_box_mode(True)
 
-        # Scrubber bar
+        # Fluent scrubber bar
         scrub = QHBoxLayout()
-        self.btn_play = QPushButton("▶")
-        self.btn_play.setFixedWidth(34)
-        self.btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        scrub.setSpacing(6)
+        self.btn_play = ToolButton(FluentIcon.PLAY, self)
+        self.btn_play.setFixedSize(32, 30)
         self.btn_play.setToolTip("Play / Pause")
-        self.btn_step_back = QPushButton("-1s")
-        self.btn_step_back.setFixedWidth(38)
-        self.btn_step_fwd = QPushButton("+1s")
-        self.btn_step_fwd.setFixedWidth(38)
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.btn_play.installEventFilter(ToolTipFilter(self.btn_play, 300, ToolTipPosition.TOP))
+
+        self.btn_step_back = PushButton("-1s", self)
+        self.btn_step_back.setFixedSize(46, 30)
+        self.btn_step_back.setToolTip("Step backward 1 second")
+        self.btn_step_back.installEventFilter(ToolTipFilter(self.btn_step_back, 300, ToolTipPosition.TOP))
+
+        self.btn_step_fwd = PushButton("+1s", self)
+        self.btn_step_fwd.setFixedSize(46, 30)
+        self.btn_step_fwd.setToolTip("Step forward 1 second")
+        self.btn_step_fwd.installEventFilter(ToolTipFilter(self.btn_step_fwd, 300, ToolTipPosition.TOP))
+
+        self.slider = Slider(Qt.Orientation.Horizontal, self)
         self.slider.setRange(0, 1000)
-        self.lbl_time = QLabel("00:00 / 00:00")
-        self.lbl_time.setStyleSheet("color: #94A3B8; font-size: 11px; min-width: 82px;")
+
+        self.lbl_time = CaptionLabel("00:00 / 00:00", self)
+        self.lbl_time.setMinimumWidth(84)
+
         scrub.addWidget(self.btn_play)
         scrub.addWidget(self.btn_step_back)
         scrub.addWidget(self.slider, 1)
@@ -489,7 +504,7 @@ class VideoPreviewCanvas(QWidget):
             self.stop_playback()
         else:
             self._playing = True
-            self.btn_play.setText("⏸")
+            self.btn_play.setIcon(FluentIcon.PAUSE)
             if self._current_ts >= max(0.0, self._duration - 0.1):
                 self._current_ts = 0.0
                 self._media_player.setPosition(0)
@@ -500,13 +515,13 @@ class VideoPreviewCanvas(QWidget):
     def stop_playback(self) -> None:
         self._playing = False
         if hasattr(self, "btn_play"):
-            self.btn_play.setText("▶")
+            self.btn_play.setIcon(FluentIcon.PLAY)
         self._media_player.pause()
 
     def _on_playback_state_changed(self, state) -> None:
         if state == QMediaPlayer.PlaybackState.StoppedState and self._playing:
             self._playing = False
-            self.btn_play.setText("▶")
+            self.btn_play.setIcon(FluentIcon.PLAY)
 
     def _on_video_frame(self, frame: QVideoFrame) -> None:
         if not frame.isValid():

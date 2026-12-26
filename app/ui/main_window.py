@@ -10,35 +10,55 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import QThread, Qt, QUrl, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QColorDialog,
-    QComboBox,
     QDialog,
     QFileDialog,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
-    QSlider,
-    QSpinBox,
     QSplitter,
-    QTableWidget,
+    QStackedWidget,
     QTableWidgetItem,
-    QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    CheckBox,
+    ComboBox,
+    ElevatedCardWidget,
+    FluentIcon,
+    FluentWindow,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    MessageBox,
+    MessageBoxBase,
+    NavigationItemPosition,
+    PlainTextEdit,
+    PrimaryPushButton,
+    ProgressBar,
+    PushButton,
+    SegmentedWidget,
+    Slider,
+    SpinBox,
+    StrongBodyLabel,
+    SubtitleLabel,
+    SwitchButton,
+    TableWidget,
+    TitleLabel,
+    ToolButton,
+    ToolTipFilter,
+    ToolTipPosition,
+    isDarkTheme,
+    toggleTheme,
 )
 
 from app.core.config import (
@@ -73,7 +93,12 @@ from app.ui.dubbing_table import DubbingTableWidget
 from app.ui.model_manager_dialog import ModelDownloadCoordinator, ModelManagerDialog
 from app.ui.preview_widget import VideoPreviewCanvas
 from app.ui.providers_dialog import ProvidersDialog, WebGeminiAssistDialog
-from app.ui.window_chrome import apply_dark_titlebar, load_app_icon, load_brand_pixmap
+from app.ui.window_chrome import (
+    apply_dark_titlebar,
+    get_available_caption_fonts,
+    load_app_icon,
+    load_brand_pixmap,
+)
 
 logger = logging.getLogger("dub_by_op.ui")
 
@@ -98,8 +123,24 @@ class _StudioWorker(QThread):
             self.failed.emit(friendly, details)
 
 
-class MainWindow(QMainWindow):
-    """Production desktop studio window for Dub by OP."""
+class _PresetNameDialog(MessageBoxBase):
+    """Fluent modal input dialog for saving a studio preset."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.titleLabel = SubtitleLabel("Save Design / Brand / Voice Preset", self)
+        self.nameEdit = LineEdit(self)
+        self.nameEdit.setPlaceholderText("Enter preset name...")
+        self.nameEdit.setClearButtonEnabled(True)
+        self.viewLayout.addWidget(self.titleLabel)
+        self.viewLayout.addWidget(self.nameEdit)
+        self.yesButton.setText("Save Preset")
+        self.cancelButton.setText("Cancel")
+        self.widget.setMinimumWidth(360)
+
+
+class MainWindow(FluentWindow):
+    """Production Windows 11 Fluent Design desktop studio window for Dub by OP."""
 
     def __init__(
         self,
@@ -163,9 +204,9 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — AI Video Dubbing Studio")
         self.setWindowIcon(load_app_icon())
-        self.resize(1460, 920)
+        self.resize(1520, 940)
+        self.navigationInterface.setExpandWidth(200)
         self._build_ui()
-        apply_dark_titlebar(self)
         self._refresh_preset_dropdowns()
         self._refresh_readiness_badges()
         self._restore_last_project_from_sqlite()
@@ -174,29 +215,28 @@ class MainWindow(QMainWindow):
             f"({self.hardware.gpu_name or f'{self.hardware.cpu_count} CPU threads'}) | Root: {self.paths.root}"
         )
 
-    # ------------------------------------------------------------------ UI Construction
+    # ------------------------------------------------------------------ Fluent UI Construction
     def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        main_row = QHBoxLayout(central)
-        main_row.setContentsMargins(10, 10, 10, 10)
-        main_row.setSpacing(10)
+        # Sub-Interface 1: Main Dubbing Studio
+        self.studio_interface = QWidget(self)
+        self.studio_interface.setObjectName("studioInterface")
+        main_row = QHBoxLayout(self.studio_interface)
+        main_row.setContentsMargins(14, 12, 14, 14)
+        main_row.setSpacing(12)
 
-        # Left workflow sidebar
+        # Left workflow card
         sidebar = self._build_workflow_sidebar()
         main_row.addWidget(sidebar)
 
-        # Center/Right vertical splitter: Previews + Design Bar on top, Dubbing/Batch/Log on bottom
-        vsplit = QSplitter(Qt.Orientation.Vertical)
+        # Center/Right vertical splitter: Previews + Design Bar on top, Dubbing Track on bottom
+        vsplit = QSplitter(Qt.Orientation.Vertical, self.studio_interface)
 
-        top_area = QWidget()
+        top_area = QWidget(vsplit)
         top_lay = QVBoxLayout(top_area)
         top_lay.setContentsMargins(0, 0, 0, 0)
-        top_lay.setSpacing(8)
+        top_lay.setSpacing(10)
 
         # Dual symmetrical video previews (50% / 50%)
-        # Left: Original Video + Interactive Design Editor (Drag / Resize)
-        # Right: Final Dubbed Output Preview (Clean Playback after Export)
         previews_row = QHBoxLayout()
         previews_row.setSpacing(10)
         self.preview_original = VideoPreviewCanvas("Original Video — Design Editor (Drag / Resize)", interactive=True)
@@ -210,13 +250,17 @@ class MainWindow(QMainWindow):
         previews_row.addWidget(card_dub, 1)
         top_lay.addLayout(previews_row, 1)
 
-        # Design & Brand control bar
+        # Fluent Design & Brand control bar
         top_lay.addWidget(self._build_design_brand_bar())
         vsplit.addWidget(top_area)
 
-        # Bottom tabs: Dubbing Track | Batch Queue | Live Log
-        self.bottom_tabs = QTabWidget()
-        self.dubbing_table = DubbingTableWidget()
+        # Dubbing Track card inside Studio
+        track_card = CardWidget(vsplit)
+        track_lay = QVBoxLayout(track_card)
+        track_lay.setContentsMargins(12, 10, 12, 12)
+        track_lay.setSpacing(6)
+
+        self.dubbing_table = DubbingTableWidget(track_card)
         self.dubbing_table.set_voices(self.project.male_voice, self.project.female_voice)
         self.dubbing_table.autoDetectAllRequested.connect(self._run_auto_detect_gender)
         self.dubbing_table.webGeminiAssistRequested.connect(self._open_web_gemini_assist)
@@ -224,168 +268,197 @@ class MainWindow(QMainWindow):
         self.dubbing_table.playSegmentAudioRequested.connect(self._play_segment_audio)
         self.dubbing_table.segmentSelected.connect(self._on_segment_selected)
         self.dubbing_table.segmentsModified.connect(self._auto_save_project)
-
-        self.bottom_tabs.addTab(self.dubbing_table, "Dubbing Track")
-        self.bottom_tabs.addTab(self._build_batch_queue_tab(), "Batch Queue")
-        self.bottom_tabs.addTab(self._build_log_tab(), "Live Log")
-        vsplit.addWidget(self.bottom_tabs)
+        track_lay.addWidget(self.dubbing_table, 1)
+        vsplit.addWidget(track_card)
 
         vsplit.setSizes([540, 340])
         main_row.addWidget(vsplit, 1)
 
-    @staticmethod
-    def _wrap_card(widget: QWidget) -> QFrame:
-        frame = QFrame()
-        frame.setStyleSheet(
-            "QFrame { background-color: #0F172A; border: 1px solid #1E293B; border-radius: 10px; }"
-        )
-        lay = QVBoxLayout(frame)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.addWidget(widget)
-        return frame
+        # Sub-Interface 2: Batch Queue
+        self.batch_interface = self._build_batch_queue_tab()
+        self.batch_interface.setObjectName("batchInterface")
 
-    def _build_workflow_sidebar(self) -> QFrame:
-        card = QFrame()
-        card.setFixedWidth(258)
-        card.setStyleSheet(
-            "QFrame { background-color: #0F172A; border: 1px solid #1E293B; border-radius: 10px; }"
+        # Sub-Interface 3: Live Log
+        self.log_interface = self._build_log_tab()
+        self.log_interface.setObjectName("logInterface")
+
+        # Register top-level Fluent Sub-Interfaces
+        self.addSubInterface(self.studio_interface, FluentIcon.VIDEO, "Studio")
+        self.addSubInterface(self.batch_interface, FluentIcon.TILES, "Batch Queue")
+        self.addSubInterface(self.log_interface, FluentIcon.COMMAND_PROMPT, "Live Log")
+
+        # Bottom navigation items: Models, Providers, Dark/Light Theme Toggle
+        self.navigationInterface.addItem(
+            routeKey="nav_models",
+            icon=FluentIcon.DOWNLOAD,
+            text="Models",
+            onClick=lambda: self._open_model_manager(),
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+            tooltip="Open AI Model Manager",
         )
+        self.navigationInterface.addItem(
+            routeKey="nav_providers",
+            icon=FluentIcon.GLOBE,
+            text="Providers",
+            onClick=lambda: self._open_providers_dialog(),
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+            tooltip="API Keys & 15-Slot Local Web Accounts",
+        )
+        self.navigationInterface.addItem(
+            routeKey="nav_theme_toggle",
+            icon=FluentIcon.BRIGHTNESS,
+            text="Theme",
+            onClick=self._toggle_theme,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+            tooltip="Toggle Dark / Light theme",
+        )
+
+    def _toggle_theme(self) -> None:
+        toggleTheme()
+        self._refresh_readiness_badges()
+        mode_name = "Dark" if isDarkTheme() else "Light"
+        InfoBar.success(
+            "Theme Switched",
+            f"Switched to Windows 11 Fluent {mode_name} mode.",
+            duration=1800,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
+
+    @staticmethod
+    def _wrap_card(widget: QWidget) -> ElevatedCardWidget:
+        card = ElevatedCardWidget()
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.addWidget(widget)
+        return card
+
+    def _build_workflow_sidebar(self) -> ElevatedCardWidget:
+        card = ElevatedCardWidget(self.studio_interface)
+        card.setFixedWidth(282)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
 
         brand_row = QHBoxLayout()
         brand_row.setSpacing(10)
         brand_pm = load_brand_pixmap(38)
         if brand_pm is not None:
-            lbl_logo = QLabel()
+            lbl_logo = QLabel(card)
             lbl_logo.setPixmap(brand_pm)
             lbl_logo.setFixedSize(38, 38)
-            lbl_logo.setStyleSheet("border: none; background: transparent;")
             brand_row.addWidget(lbl_logo)
 
         brand_text_col = QVBoxLayout()
-        brand_text_col.setSpacing(1)
-        brand = QLabel("Dub by OP")
-        brand.setStyleSheet("font-size: 17px; font-weight: 800; color: #38BDF8; border: none; background: transparent;")
-        sub = QLabel("AI Video Dubbing Studio")
-        sub.setStyleSheet("color: #94A3B8; font-size: 11px; border: none; background: transparent;")
-        brand_text_col.addWidget(brand)
-        brand_text_col.addWidget(sub)
+        brand_text_col.setSpacing(0)
+        brand_text_col.addWidget(SubtitleLabel("Dub by OP", card))
+        brand_text_col.addWidget(CaptionLabel("AI Video Dubbing Studio", card))
         brand_row.addLayout(brand_text_col, 1)
         lay.addLayout(brand_row)
 
-        hw_badge = QLabel(
+        hw_badge = CaptionLabel(
             f"● {self.hardware.preferred_device.upper()} — "
-            f"{self.hardware.gpu_name or f'{self.hardware.cpu_count} CPU Threads'}"
-        )
-        hw_badge.setStyleSheet(
-            "background: #111827; color: #34D399; border: 1px solid #1F2937; border-radius: 6px; padding: 5px 8px; font-size: 11px;"
+            f"{self.hardware.gpu_name or f'{self.hardware.cpu_count} CPU Threads'}",
+            card,
         )
         lay.addWidget(hw_badge)
 
         # Project actions
         proj_row = QHBoxLayout()
         proj_row.setSpacing(6)
-        self.btn_import = QPushButton("Import Video")
-        self.btn_import.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_import.setStyleSheet(
-            "QPushButton { background: #0284C7; color: #FFF; font-weight: 700; border-radius: 6px; padding: 7px; }"
-            "QPushButton:hover { background: #0369A1; }"
-        )
+        self.btn_import = PrimaryPushButton(FluentIcon.FOLDER_ADD, "Import", card)
+        self.btn_import.setToolTip("Import a source video to dub")
+        self.btn_import.installEventFilter(ToolTipFilter(self.btn_import, 300, ToolTipPosition.TOP))
         self.btn_import.clicked.connect(self._import_video)
 
-        self.btn_new_import = QPushButton("New Import")
-        self.btn_new_import.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_new_import = PushButton(FluentIcon.ADD, "New", card)
         self.btn_new_import.setToolTip("Save current project, reset workspace, and import a new video")
-        self.btn_new_import.setStyleSheet(
-            "QPushButton { background: #2563EB; color: #FFF; font-weight: 700; border-radius: 6px; padding: 7px; }"
-            "QPushButton:hover { background: #1D4ED8; }"
-        )
+        self.btn_new_import.installEventFilter(ToolTipFilter(self.btn_new_import, 300, ToolTipPosition.TOP))
         self.btn_new_import.clicked.connect(self._new_import)
 
-        self.btn_save = QPushButton("Save")
-        self.btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save = ToolButton(FluentIcon.SAVE, card)
+        self.btn_save.setToolTip("Save project to SQLite3")
+        self.btn_save.installEventFilter(ToolTipFilter(self.btn_save, 300, ToolTipPosition.TOP))
         self.btn_save.clicked.connect(self._save_project_explicit)
 
-        self.btn_open_proj = QPushButton("History")
-        self.btn_open_proj.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_open_proj.setToolTip("Open a previously saved project from SQLite3")
-        self.btn_open_proj.clicked.connect(self._open_saved_project_picker)
-
         proj_row.addWidget(self.btn_import, 2)
-        proj_row.addWidget(self.btn_new_import, 2)
-        proj_row.addWidget(self.btn_save, 1)
+        proj_row.addWidget(self.btn_new_import, 1)
+        proj_row.addWidget(self.btn_save)
         lay.addLayout(proj_row)
 
-        proj_row2 = QHBoxLayout()
-        proj_row2.addWidget(self.btn_open_proj)
-        lay.addLayout(proj_row2)
+        self.btn_open_proj = PushButton(FluentIcon.HISTORY, "Project History", card)
+        self.btn_open_proj.setToolTip("Open or manage previously saved projects from SQLite3")
+        self.btn_open_proj.installEventFilter(ToolTipFilter(self.btn_open_proj, 300, ToolTipPosition.TOP))
+        self.btn_open_proj.clicked.connect(self._open_saved_project_picker)
+        lay.addWidget(self.btn_open_proj)
 
-        self.lbl_video_name = QLabel("No video loaded")
+        self.lbl_video_name = CaptionLabel("No video loaded", card)
         self.lbl_video_name.setWordWrap(True)
-        self.lbl_video_name.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
         lay.addWidget(self.lbl_video_name)
 
-        # Clean 3-row Language & Voice selector (Source, Target, Voice)
+        # Language & Voice selector
         grid = QGridLayout()
         grid.setSpacing(6)
-        self.cmb_src_lang = QComboBox()
+        self.cmb_src_lang = ComboBox(card)
         self.cmb_src_lang.addItems(["auto", "zh", "en", "ja", "ko", "yue"])
         self.cmb_src_lang.setCurrentText(self.settings.source_language)
 
-        self.cmb_tgt_lang = QComboBox()
-        self.cmb_tgt_lang.addItem("Khmer (km)", "km")
-        self.cmb_tgt_lang.addItem("English (en)", "en")
+        self.cmb_tgt_lang = ComboBox(card)
+        self.cmb_tgt_lang.addItem("Khmer (km)", userData="km")
+        self.cmb_tgt_lang.addItem("English (en)", userData="en")
         tgt_idx = self.cmb_tgt_lang.findData(self.settings.target_language)
         if tgt_idx >= 0:
             self.cmb_tgt_lang.setCurrentIndex(tgt_idx)
         self.cmb_tgt_lang.currentIndexChanged.connect(self._on_target_language_changed)
 
-        self.cmb_voice_mode = QComboBox()
+        self.cmb_voice_mode = ComboBox(card)
         self.cmb_voice_mode.currentIndexChanged.connect(self._on_voice_mode_changed)
 
-        def _lbl(text: str) -> QLabel:
-            lb = QLabel(text)
-            lb.setStyleSheet("color: #CBD5E1; font-size: 11px; border: none; background: transparent;")
-            return lb
-
-        grid.addWidget(_lbl("Source:"), 0, 0)
+        grid.addWidget(CaptionLabel("Source:", card), 0, 0)
         grid.addWidget(self.cmb_src_lang, 0, 1)
-        grid.addWidget(_lbl("Target:"), 1, 0)
+        grid.addWidget(CaptionLabel("Target:", card), 1, 0)
         grid.addWidget(self.cmb_tgt_lang, 1, 1)
-        grid.addWidget(_lbl("Voice:"), 2, 0)
+        grid.addWidget(CaptionLabel("Voice:", card), 2, 0)
         grid.addWidget(self.cmb_voice_mode, 2, 1)
         lay.addLayout(grid)
 
-        self.chk_sep = QCheckBox("Separate Vocals / BGM first")
+        # Fluent SwitchButtons for boolean pipeline settings
+        sw1_row = QHBoxLayout()
+        sw1_row.addWidget(BodyLabel("Separate Vocals", card), 1)
+        self.chk_sep = SwitchButton(card)
+        self.chk_sep.setOnText("On")
+        self.chk_sep.setOffText("Off")
         self.chk_sep.setChecked(self.settings.use_vocal_separation)
-        self.chk_auto_gender = QCheckBox("Auto-detect M/F after STT")
+        sw1_row.addWidget(self.chk_sep)
+        lay.addLayout(sw1_row)
+
+        sw2_row = QHBoxLayout()
+        sw2_row.addWidget(BodyLabel("Auto-detect M/F", card), 1)
+        self.chk_auto_gender = SwitchButton(card)
+        self.chk_auto_gender.setOnText("On")
+        self.chk_auto_gender.setOffText("Off")
         self.chk_auto_gender.setChecked(self.settings.auto_detect_gender)
-        lay.addWidget(self.chk_sep)
-        lay.addWidget(self.chk_auto_gender)
+        sw2_row.addWidget(self.chk_auto_gender)
+        lay.addLayout(sw2_row)
+
         self._populate_voice_options(preserve_mode=self.settings.voice_mode)
 
         # Pipeline action buttons
-        self.btn_step_sep = QPushButton("1. Separate Vocals / BGM")
-        self.btn_step_stt = QPushButton("2. Transcribe + Auto-Gender")
-        self.btn_step_tr = QPushButton("3. Translate Track")
-        self.btn_step_tts = QPushButton("4. Generate Edge TTS")
+        self.btn_step_sep = PushButton(FluentIcon.MUSIC, "1. Separate Vocals / BGM", card)
+        self.btn_step_stt = PushButton(FluentIcon.MICROPHONE, "2. Transcribe + Gender", card)
+        self.btn_step_tr = PushButton(FluentIcon.LANGUAGE, "3. Translate Track", card)
+        self.btn_step_tts = PushButton(FluentIcon.MEDIA, "4. Generate Edge TTS", card)
 
-        self.btn_auto_dub = QPushButton("⚡ Auto Dub (Steps 1 → 4)")
-        self.btn_auto_dub.setToolTip("Automatically run Vocal Separation, Transcribe, Translate, and Edge TTS — then review before Export")
-        self.btn_auto_dub.setStyleSheet(
-            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7C3AED, stop:1 #0284C7); "
-            "color: #FFFFFF; font-weight: 700; border: 1px solid #38BDF8; border-radius: 6px; padding: 8px; }"
-            "QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6D28D9, stop:1 #0369A1); }"
-            "QPushButton:disabled { background: #1E293B; color: #475569; border-color: #1E293B; }"
+        self.btn_auto_dub = PrimaryPushButton(FluentIcon.SPEED_HIGH, "Auto Dub (Steps 1 → 4)", card)
+        self.btn_auto_dub.setToolTip(
+            "Automatically run Vocal Separation, Transcribe, Translate, and Edge TTS — then review before Export"
         )
+        self.btn_auto_dub.installEventFilter(ToolTipFilter(self.btn_auto_dub, 300, ToolTipPosition.RIGHT))
 
-        self.btn_step_exp = QPushButton("5. Export Dubbed MP4")
-        self.btn_step_exp.setStyleSheet(
-            "QPushButton { background: #059669; color: #FFF; font-weight: 700; border-radius: 6px; padding: 8px; }"
-            "QPushButton:hover { background: #047857; }"
-        )
+        self.btn_step_exp = PrimaryPushButton(FluentIcon.SAVE, "5. Export Dubbed MP4", card)
 
         self.btn_step_sep.clicked.connect(self._run_separation)
         self.btn_step_stt.clicked.connect(self._run_transcribe_and_gender)
@@ -402,25 +475,17 @@ class MainWindow(QMainWindow):
             self.btn_auto_dub,
             self.btn_step_exp,
         ):
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             lay.addWidget(btn)
 
         # Live Engine Readiness Card
-        readiness_card = QFrame()
-        readiness_card.setStyleSheet(
-            "QFrame { background: #111827; border: 1px solid #1F2937; border-radius: 8px; }"
-        )
+        readiness_card = CardWidget(card)
         r_lay = QVBoxLayout(readiness_card)
-        r_lay.setContentsMargins(8, 6, 8, 6)
+        r_lay.setContentsMargins(10, 8, 10, 8)
         r_lay.setSpacing(3)
-        r_hdr = QLabel("Engine Readiness")
-        r_hdr.setStyleSheet("color: #94A3B8; font-size: 10px; font-weight: 700; border: none;")
-        self.lbl_ready_sep = QLabel("")
-        self.lbl_ready_stt = QLabel("")
-        self.lbl_ready_tr = QLabel("")
-        for lbl in (self.lbl_ready_sep, self.lbl_ready_stt, self.lbl_ready_tr):
-            lbl.setStyleSheet("font-size: 11px; border: none;")
-        r_lay.addWidget(r_hdr)
+        r_lay.addWidget(StrongBodyLabel("Engine Readiness", readiness_card))
+        self.lbl_ready_sep = CaptionLabel("", readiness_card)
+        self.lbl_ready_stt = CaptionLabel("", readiness_card)
+        self.lbl_ready_tr = CaptionLabel("", readiness_card)
         r_lay.addWidget(self.lbl_ready_sep)
         r_lay.addWidget(self.lbl_ready_stt)
         r_lay.addWidget(self.lbl_ready_tr)
@@ -429,264 +494,320 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
 
         # Progress bar & status
-        self.lbl_status = QLabel("● Ready")
+        self.lbl_status = CaptionLabel("● Ready", card)
         self.lbl_status.setWordWrap(True)
-        self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600; border: none;")
-        self.progress_bar = QProgressBar()
+        self.progress_bar = ProgressBar(card)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFixedHeight(14)
         lay.addWidget(self.lbl_status)
         lay.addWidget(self.progress_bar)
 
-        # Settings dialogs
+        # Quick settings shortcuts
         dlg_row = QHBoxLayout()
-        btn_models = QPushButton("Models")
-        btn_models.clicked.connect(self._open_model_manager)
-        btn_providers = QPushButton("Providers")
-        btn_providers.clicked.connect(self._open_providers_dialog)
-        dlg_row.addWidget(btn_models)
-        dlg_row.addWidget(btn_providers)
+        dlg_row.setSpacing(6)
+        btn_models = PushButton(FluentIcon.DOWNLOAD, "Models", card)
+        btn_models.clicked.connect(lambda: self._open_model_manager())
+        btn_providers = PushButton(FluentIcon.GLOBE, "Providers", card)
+        btn_providers.clicked.connect(lambda: self._open_providers_dialog())
+        dlg_row.addWidget(btn_models, 1)
+        dlg_row.addWidget(btn_providers, 1)
         lay.addLayout(dlg_row)
         return card
 
-    def _build_design_brand_bar(self) -> QTabWidget:
-        tabs = QTabWidget()
-        tabs.setFixedHeight(138)
+    def _build_design_brand_bar(self) -> CardWidget:
+        wrapper = CardWidget(self.studio_interface)
+        wrapper.setFixedHeight(162)
+        w_lay = QVBoxLayout(wrapper)
+        w_lay.setContentsMargins(12, 8, 12, 8)
+        w_lay.setSpacing(6)
+
+        pivot = SegmentedWidget(wrapper)
+        stack = QStackedWidget(wrapper)
 
         # Tab 1: Canvas & Background
-        t_canvas = QWidget()
+        t_canvas = QWidget(stack)
         l_can = QHBoxLayout(t_canvas)
-        self.cmb_canvas = QComboBox()
+        l_can.setContentsMargins(4, 2, 4, 2)
+        l_can.setSpacing(8)
+        self.cmb_canvas = ComboBox(t_canvas)
         self.cmb_canvas.addItems(["Original", "9:16", "16:9", "1:1"])
         self.cmb_canvas.currentTextChanged.connect(self._sync_design_from_controls)
 
-        self.cmb_bg_mode = QComboBox()
+        self.cmb_bg_mode = ComboBox(t_canvas)
         self.cmb_bg_mode.addItems(["Blur", "Colour", "Gradient"])
         self.cmb_bg_mode.currentTextChanged.connect(self._sync_design_from_controls)
 
-        self.sld_bg_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sld_bg_blur = Slider(Qt.Orientation.Horizontal, t_canvas)
         self.sld_bg_blur.setRange(2, 60)
         self.sld_bg_blur.setValue(28)
+        self.sld_bg_blur.setFixedWidth(110)
         self.sld_bg_blur.valueChanged.connect(self._sync_design_from_controls)
 
-        btn_bg_col = QPushButton("BG Color")
+        btn_bg_col = PushButton(FluentIcon.PALETTE, "BG Color", t_canvas)
         btn_bg_col.clicked.connect(lambda: self._pick_color("bg_color"))
-        btn_grad_top = QPushButton("Grad Top")
+        btn_grad_top = PushButton(FluentIcon.PALETTE, "Grad Top", t_canvas)
         btn_grad_top.clicked.connect(lambda: self._pick_color("grad_top"))
-        btn_grad_bot = QPushButton("Grad Bottom")
+        btn_grad_bot = PushButton(FluentIcon.PALETTE, "Grad Bottom", t_canvas)
         btn_grad_bot.clicked.connect(lambda: self._pick_color("grad_bot"))
 
-        l_can.addWidget(QLabel("Canvas:"))
+        l_can.addWidget(CaptionLabel("Canvas:", t_canvas))
         l_can.addWidget(self.cmb_canvas)
-        l_can.addWidget(QLabel("Background:"))
+        l_can.addWidget(CaptionLabel("Background:", t_canvas))
         l_can.addWidget(self.cmb_bg_mode)
-        l_can.addWidget(QLabel("Blur:"))
+        l_can.addWidget(CaptionLabel("Blur:", t_canvas))
         l_can.addWidget(self.sld_bg_blur)
         l_can.addWidget(btn_bg_col)
         l_can.addWidget(btn_grad_top)
         l_can.addWidget(btn_grad_bot)
         l_can.addStretch(1)
-        tabs.addTab(t_canvas, "Canvas & Background")
+        stack.addWidget(t_canvas)
 
         # Tab 2: Transform & Blur Box
-        t_tf = QWidget()
+        t_tf = QWidget(stack)
         l_tf = QHBoxLayout(t_tf)
-        self.cmb_rotate = QComboBox()
+        l_tf.setContentsMargins(4, 2, 4, 2)
+        l_tf.setSpacing(8)
+        self.cmb_rotate = ComboBox(t_tf)
         self.cmb_rotate.addItems(["0", "90", "180", "270"])
         self.cmb_rotate.currentTextChanged.connect(self._sync_design_from_controls)
-        self.chk_flip_h = QCheckBox("Flip H")
-        self.chk_flip_v = QCheckBox("Flip V")
+        self.chk_flip_h = CheckBox("Flip H", t_tf)
+        self.chk_flip_v = CheckBox("Flip V", t_tf)
         self.chk_flip_h.toggled.connect(self._sync_design_from_controls)
         self.chk_flip_v.toggled.connect(self._sync_design_from_controls)
-        btn_reset_vid = QPushButton("Reset Video Rect")
+        btn_reset_vid = PushButton(FluentIcon.SYNC, "Reset Rect", t_tf)
         btn_reset_vid.clicked.connect(self._reset_video_rect)
 
-        self.chk_blur_box = QCheckBox("Blur Box (Hide Original Subs)")
+        self.chk_blur_box = CheckBox("Blur Box (Hide Subs)", t_tf)
         self.chk_blur_box.toggled.connect(self._sync_design_from_controls)
-        self.sld_bb_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sld_bb_blur = Slider(Qt.Orientation.Horizontal, t_tf)
         self.sld_bb_blur.setRange(4, 60)
         self.sld_bb_blur.setValue(24)
+        self.sld_bb_blur.setFixedWidth(110)
         self.sld_bb_blur.valueChanged.connect(self._sync_design_from_controls)
 
-        l_tf.addWidget(QLabel("Rotate:"))
+        l_tf.addWidget(CaptionLabel("Rotate:", t_tf))
         l_tf.addWidget(self.cmb_rotate)
         l_tf.addWidget(self.chk_flip_h)
         l_tf.addWidget(self.chk_flip_v)
         l_tf.addWidget(btn_reset_vid)
-        l_tf.addSpacing(16)
+        l_tf.addSpacing(12)
         l_tf.addWidget(self.chk_blur_box)
-        l_tf.addWidget(QLabel("Blur:"))
+        l_tf.addWidget(CaptionLabel("Blur:", t_tf))
         l_tf.addWidget(self.sld_bb_blur)
         l_tf.addStretch(1)
-        tabs.addTab(t_tf, "Transform & Blur Box")
+        stack.addWidget(t_tf)
 
-        # Tab 3: Brand & Sponsor Overlays (Text, Logo, Sponsor PiP Video)
-        t_brand = QWidget()
+        # Tab 3: Brand & Sponsor Overlays
+        t_brand = QWidget(stack)
         g_br = QGridLayout(t_brand)
-        g_br.setContentsMargins(6, 4, 6, 4)
+        g_br.setContentsMargins(4, 2, 4, 2)
         g_br.setSpacing(6)
 
-        # Row 0: Custom Text
-        self.chk_text = QCheckBox("Text:")
+        self.chk_text = CheckBox("Text:", t_brand)
         self.chk_text.toggled.connect(self._sync_design_from_controls)
-        self.ed_brand_text = QLineEdit()
+        self.ed_brand_text = LineEdit(t_brand)
         self.ed_brand_text.setPlaceholderText("Khmer / English watermark text...")
         self.ed_brand_text.textChanged.connect(self._sync_design_from_controls)
-        self.spn_text_size = QSpinBox()
+        self.spn_text_size = SpinBox(t_brand)
         self.spn_text_size.setRange(14, 140)
         self.spn_text_size.setValue(40)
         self.spn_text_size.valueChanged.connect(self._sync_design_from_controls)
-        btn_txt_col = QPushButton("Color")
+        btn_txt_col = PushButton(FluentIcon.PALETTE, "Color", t_brand)
         btn_txt_col.clicked.connect(lambda: self._pick_color("text_color"))
-        self.sld_txt_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sld_txt_blur = Slider(Qt.Orientation.Horizontal, t_brand)
         self.sld_txt_blur.setRange(0, 20)
-        self.sld_txt_blur.setToolTip("Clear <-> Blur")
+        self.sld_txt_blur.setFixedWidth(80)
         self.sld_txt_blur.valueChanged.connect(self._sync_design_from_controls)
-        self.sld_txt_op = QSlider(Qt.Orientation.Horizontal)
+        self.sld_txt_op = Slider(Qt.Orientation.Horizontal, t_brand)
         self.sld_txt_op.setRange(10, 100)
         self.sld_txt_op.setValue(100)
+        self.sld_txt_op.setFixedWidth(80)
         self.sld_txt_op.valueChanged.connect(self._sync_design_from_controls)
 
         g_br.addWidget(self.chk_text, 0, 0)
         g_br.addWidget(self.ed_brand_text, 0, 1)
         g_br.addWidget(self.spn_text_size, 0, 2)
         g_br.addWidget(btn_txt_col, 0, 3)
-        g_br.addWidget(QLabel("Blur:"), 0, 4)
+        g_br.addWidget(CaptionLabel("Blur:", t_brand), 0, 4)
         g_br.addWidget(self.sld_txt_blur, 0, 5)
-        g_br.addWidget(QLabel("Opacity:"), 0, 6)
+        g_br.addWidget(CaptionLabel("Opacity:", t_brand), 0, 6)
         g_br.addWidget(self.sld_txt_op, 0, 7)
 
-        # Row 1: Logo Image
-        self.chk_logo = QCheckBox("Logo:")
+        self.chk_logo = CheckBox("Logo:", t_brand)
         self.chk_logo.toggled.connect(self._sync_design_from_controls)
-        btn_logo = QPushButton("Upload Logo (PNG/JPG/WebP)")
+        btn_logo = PushButton(FluentIcon.FOLDER, "Upload Logo (PNG/JPG/WebP)", t_brand)
         btn_logo.clicked.connect(self._upload_logo)
-        self.sld_logo_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sld_logo_blur = Slider(Qt.Orientation.Horizontal, t_brand)
         self.sld_logo_blur.setRange(0, 20)
+        self.sld_logo_blur.setFixedWidth(80)
         self.sld_logo_blur.valueChanged.connect(self._sync_design_from_controls)
-        self.sld_logo_op = QSlider(Qt.Orientation.Horizontal)
+        self.sld_logo_op = Slider(Qt.Orientation.Horizontal, t_brand)
         self.sld_logo_op.setRange(10, 100)
         self.sld_logo_op.setValue(100)
+        self.sld_logo_op.setFixedWidth(80)
         self.sld_logo_op.valueChanged.connect(self._sync_design_from_controls)
 
         g_br.addWidget(self.chk_logo, 1, 0)
         g_br.addWidget(btn_logo, 1, 1, 1, 3)
-        g_br.addWidget(QLabel("Blur:"), 1, 4)
+        g_br.addWidget(CaptionLabel("Blur:", t_brand), 1, 4)
         g_br.addWidget(self.sld_logo_blur, 1, 5)
-        g_br.addWidget(QLabel("Opacity:"), 1, 6)
+        g_br.addWidget(CaptionLabel("Opacity:", t_brand), 1, 6)
         g_br.addWidget(self.sld_logo_op, 1, 7)
 
-        # Row 2: Sponsor PiP Video
-        self.chk_sponsor = QCheckBox("Sponsor PiP:")
+        self.chk_sponsor = CheckBox("Sponsor PiP:", t_brand)
         self.chk_sponsor.toggled.connect(self._sync_design_from_controls)
-        btn_sponsor = QPushButton("Upload Sponsor Video")
+        btn_sponsor = PushButton(FluentIcon.VIDEO, "Upload Sponsor Video", t_brand)
         btn_sponsor.clicked.connect(self._upload_sponsor_video)
-        self.chk_sp_loop = QCheckBox("Loop")
+        self.chk_sp_loop = CheckBox("Loop", t_brand)
         self.chk_sp_loop.setChecked(True)
         self.chk_sp_loop.toggled.connect(self._sync_design_from_controls)
-        self.sld_sp_blur = QSlider(Qt.Orientation.Horizontal)
+        self.sld_sp_blur = Slider(Qt.Orientation.Horizontal, t_brand)
         self.sld_sp_blur.setRange(0, 20)
+        self.sld_sp_blur.setFixedWidth(80)
         self.sld_sp_blur.valueChanged.connect(self._sync_design_from_controls)
-        self.sld_sp_op = QSlider(Qt.Orientation.Horizontal)
+        self.sld_sp_op = Slider(Qt.Orientation.Horizontal, t_brand)
         self.sld_sp_op.setRange(10, 100)
         self.sld_sp_op.setValue(100)
+        self.sld_sp_op.setFixedWidth(80)
         self.sld_sp_op.valueChanged.connect(self._sync_design_from_controls)
 
         g_br.addWidget(self.chk_sponsor, 2, 0)
         g_br.addWidget(btn_sponsor, 2, 1, 1, 2)
         g_br.addWidget(self.chk_sp_loop, 2, 3)
-        g_br.addWidget(QLabel("Blur:"), 2, 4)
+        g_br.addWidget(CaptionLabel("Blur:", t_brand), 2, 4)
         g_br.addWidget(self.sld_sp_blur, 2, 5)
-        g_br.addWidget(QLabel("Opacity:"), 2, 6)
+        g_br.addWidget(CaptionLabel("Opacity:", t_brand), 2, 6)
         g_br.addWidget(self.sld_sp_op, 2, 7)
-        tabs.addTab(t_brand, "Brand & Sponsor Overlays")
+        stack.addWidget(t_brand)
 
         # Tab 4: Khmer Animated Captions (9 ASS Presets)
-        t_cap = QWidget()
+        t_cap = QWidget(stack)
         l_cap = QHBoxLayout(t_cap)
-        self.chk_captions = QCheckBox("Enable Captions")
+        l_cap.setContentsMargins(4, 2, 4, 2)
+        l_cap.setSpacing(8)
+        self.chk_captions = CheckBox("Enable Captions", t_cap)
         self.chk_captions.setChecked(True)
         self.chk_captions.toggled.connect(self._sync_design_from_controls)
 
-        self.cmb_cap_style = QComboBox()
+        self.cmb_cap_style = ComboBox(t_cap)
         self.cmb_cap_style.addItems(list(CAPTION_STYLES))
         self.cmb_cap_style.setCurrentText("Bold Pop")
         self.cmb_cap_style.currentTextChanged.connect(self._sync_design_from_controls)
 
-        self.cmb_cap_font = QComboBox()
-        self.cmb_cap_font.addItems(["Leelawadee UI", "Arial", "Noto Sans Khmer", "Khmer OS Battambang"])
+        self.cmb_cap_font = ComboBox(t_cap)
+        self.cmb_cap_font.addItems(get_available_caption_fonts())
+        self.cmb_cap_font.setCurrentText("Noto Sans Khmer")
         self.cmb_cap_font.currentTextChanged.connect(self._sync_design_from_controls)
 
-        self.spn_cap_size = QSpinBox()
+        self.spn_cap_size = SpinBox(t_cap)
         self.spn_cap_size.setRange(20, 140)
         self.spn_cap_size.setValue(52)
         self.spn_cap_size.valueChanged.connect(self._sync_design_from_controls)
 
-        self.spn_words_cue = QSpinBox()
+        self.spn_words_cue = SpinBox(t_cap)
         self.spn_words_cue.setRange(1, 10)
         self.spn_words_cue.setValue(4)
         self.spn_words_cue.valueChanged.connect(self._sync_design_from_controls)
 
-        btn_cap_prim = QPushButton("Primary")
+        btn_cap_prim = PushButton(FluentIcon.PALETTE, "Primary", t_cap)
         btn_cap_prim.clicked.connect(lambda: self._pick_color("cap_primary"))
-        btn_cap_hi = QPushButton("Highlight")
+        btn_cap_hi = PushButton(FluentIcon.PALETTE, "Highlight", t_cap)
         btn_cap_hi.clicked.connect(lambda: self._pick_color("cap_highlight"))
 
         l_cap.addWidget(self.chk_captions)
-        l_cap.addWidget(QLabel("Style:"))
+        l_cap.addWidget(CaptionLabel("Style:", t_cap))
         l_cap.addWidget(self.cmb_cap_style)
-        l_cap.addWidget(QLabel("Font:"))
+        l_cap.addWidget(CaptionLabel("Font:", t_cap))
         l_cap.addWidget(self.cmb_cap_font)
-        l_cap.addWidget(QLabel("Size:"))
+        l_cap.addWidget(CaptionLabel("Size:", t_cap))
         l_cap.addWidget(self.spn_cap_size)
-        l_cap.addWidget(QLabel("Words/cue:"))
+        l_cap.addWidget(CaptionLabel("Words:", t_cap))
         l_cap.addWidget(self.spn_words_cue)
         l_cap.addWidget(btn_cap_prim)
         l_cap.addWidget(btn_cap_hi)
         l_cap.addStretch(1)
-        tabs.addTab(t_cap, "Khmer Captions (9 Styles)")
+        stack.addWidget(t_cap)
 
         # Tab 5: Saved Design/Brand/Voice Presets
-        t_pre = QWidget()
+        t_pre = QWidget(stack)
         l_pre = QHBoxLayout(t_pre)
-        self.cmb_presets = QComboBox()
-        btn_apply_pre = QPushButton("Load Preset")
+        l_pre.setContentsMargins(4, 2, 4, 2)
+        l_pre.setSpacing(8)
+        self.cmb_presets = ComboBox(t_pre)
+        btn_apply_pre = PrimaryPushButton(FluentIcon.CHECKBOX, "Load Preset", t_pre)
         btn_apply_pre.clicked.connect(self._load_selected_preset)
-        btn_save_pre = QPushButton("Save Current as Preset")
+        btn_save_pre = PushButton(FluentIcon.SAVE, "Save Current as Preset", t_pre)
         btn_save_pre.clicked.connect(self._save_current_preset)
-        btn_del_pre = QPushButton("Delete Preset")
+        btn_del_pre = PushButton(FluentIcon.DELETE, "Delete Preset", t_pre)
         btn_del_pre.clicked.connect(self._delete_selected_preset)
-        l_pre.addWidget(QLabel("Saved Preset:"))
+        l_pre.addWidget(CaptionLabel("Saved Preset:", t_pre))
         l_pre.addWidget(self.cmb_presets, 1)
         l_pre.addWidget(btn_apply_pre)
         l_pre.addWidget(btn_save_pre)
         l_pre.addWidget(btn_del_pre)
-        tabs.addTab(t_pre, "Presets")
-        return tabs
+        stack.addWidget(t_pre)
+
+        design_pages = {
+            "canvas": 0,
+            "transform": 1,
+            "brand": 2,
+            "captions": 3,
+            "presets": 4,
+        }
+        for key, title, icon in (
+            ("canvas", "Canvas && BG", FluentIcon.BRUSH),
+            ("transform", "Transform && Blur", FluentIcon.ALIGNMENT),
+            ("brand", "Brand && Sponsor", FluentIcon.TAG),
+            ("captions", "Khmer Captions", FluentIcon.FONT),
+            ("presets", "Presets", FluentIcon.SAVE),
+        ):
+            pivot.addItem(routeKey=key, text=title, icon=icon)
+
+        pivot.currentItemChanged.connect(lambda k: stack.setCurrentIndex(design_pages.get(k, 0)))
+        pivot.setCurrentItem("canvas")
+        stack.setCurrentIndex(0)
+        self._design_pivot = pivot
+        self._design_stack = stack
+
+        w_lay.addWidget(pivot)
+        w_lay.addWidget(stack, 1)
+        return wrapper
 
     def _build_batch_queue_tab(self) -> QWidget:
-        w = QWidget()
+        w = QWidget(self)
         lay = QVBoxLayout(w)
-        bar = QHBoxLayout()
-        btn_add = QPushButton("Add Videos to Queue")
+        lay.setContentsMargins(20, 16, 20, 20)
+        lay.setSpacing(12)
+
+        lay.addWidget(TitleLabel("Batch Video Queue", w))
+        lay.addWidget(CaptionLabel("Queue multiple videos for automated separation, transcription, translation, Edge TTS, and MP4 export.", w))
+
+        bar_card = CardWidget(w)
+        bar = QHBoxLayout(bar_card)
+        bar.setContentsMargins(14, 10, 14, 10)
+        bar.setSpacing(10)
+
+        btn_add = PushButton(FluentIcon.ADD, "Add Videos to Queue", bar_card)
         btn_add.clicked.connect(self._add_batch_videos)
-        btn_clear = QPushButton("Clear Queue")
+        btn_clear = PushButton(FluentIcon.DELETE, "Clear Queue", bar_card)
         btn_clear.clicked.connect(self._clear_batch_queue)
-        self.cmb_batch_preset = QComboBox()
-        btn_run_batch = QPushButton("Run Batch Queue")
-        btn_run_batch.setStyleSheet("QPushButton { background: #0284C7; color: #FFF; font-weight: 700; padding: 5px 14px; border-radius: 5px; }")
+        self.cmb_batch_preset = ComboBox(bar_card)
+        btn_run_batch = PrimaryPushButton(FluentIcon.PLAY, "Run Batch Queue", bar_card)
         btn_run_batch.clicked.connect(self._run_batch_queue)
 
         bar.addWidget(btn_add)
         bar.addWidget(btn_clear)
-        bar.addWidget(QLabel("Apply Preset:"))
+        bar.addWidget(BodyLabel("Apply Preset:", bar_card))
         bar.addWidget(self.cmb_batch_preset)
         bar.addStretch(1)
         bar.addWidget(btn_run_batch)
-        lay.addLayout(bar)
+        lay.addWidget(bar_card)
 
-        self.tbl_batch = QTableWidget(0, 4)
+        self.tbl_batch = TableWidget(w)
+        self.tbl_batch.setColumnCount(4)
+        self.tbl_batch.setRowCount(0)
+        self.tbl_batch.setBorderVisible(True)
+        self.tbl_batch.setBorderRadius(8)
         self.tbl_batch.setHorizontalHeaderLabels(["Video File", "Preset", "Status", "Detail"])
         self.tbl_batch.verticalHeader().setVisible(False)
         self.tbl_batch.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -695,14 +816,22 @@ class MainWindow(QMainWindow):
         return w
 
     def _build_log_tab(self) -> QWidget:
-        w = QWidget()
+        w = QWidget(self)
         lay = QVBoxLayout(w)
-        self.txt_log = QTextEdit()
+        lay.setContentsMargins(20, 16, 20, 20)
+        lay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.addWidget(TitleLabel("Studio Live Log", w))
+        hdr.addStretch(1)
+        btn_clr = PushButton(FluentIcon.DELETE, "Clear Log", w)
+        hdr.addWidget(btn_clr)
+        lay.addLayout(hdr)
+
+        self.txt_log = PlainTextEdit(w)
         self.txt_log.setReadOnly(True)
-        btn_clr = QPushButton("Clear Log")
         btn_clr.clicked.connect(self.txt_log.clear)
         lay.addWidget(self.txt_log, 1)
-        lay.addWidget(btn_clr, 0, Qt.AlignmentFlag.AlignRight)
         return w
 
     # ------------------------------------------------------------------ Design & Preview Sync
@@ -721,13 +850,13 @@ class MainWindow(QMainWindow):
         self.cmb_voice_mode.blockSignals(True)
         self.cmb_voice_mode.clear()
         if lang == "en":
-            self.cmb_voice_mode.addItem("Mix Both (Andrew + Ava)", "dual")
-            self.cmb_voice_mode.addItem("Male — Andrew", "male_only")
-            self.cmb_voice_mode.addItem("Female — Ava", "female_only")
+            self.cmb_voice_mode.addItem("Mix Both (Andrew + Ava)", userData="dual")
+            self.cmb_voice_mode.addItem("Male — Andrew", userData="male_only")
+            self.cmb_voice_mode.addItem("Female — Ava", userData="female_only")
         else:
-            self.cmb_voice_mode.addItem("Mix Both (Piseth + Sreymom)", "dual")
-            self.cmb_voice_mode.addItem("Male — Piseth", "male_only")
-            self.cmb_voice_mode.addItem("Female — Sreymom", "female_only")
+            self.cmb_voice_mode.addItem("Mix Both (Piseth + Sreymom)", userData="dual")
+            self.cmb_voice_mode.addItem("Male — Piseth", userData="male_only")
+            self.cmb_voice_mode.addItem("Female — Sreymom", userData="female_only")
         idx = self.cmb_voice_mode.findData(mode_to_keep)
         self.cmb_voice_mode.setCurrentIndex(idx if idx >= 0 else 0)
         self.cmb_voice_mode.blockSignals(False)
@@ -968,6 +1097,13 @@ class MainWindow(QMainWindow):
         self.settings.last_project_id = self.project.id
         self.settings.save(self.paths.settings_file)
         self._log(f"Project saved to SQLite3: {self.project.name} ({self.project.id})")
+        InfoBar.success(
+            "Project Saved",
+            f"Saved '{self.project.name or self.project.id}' to SQLite3.",
+            duration=2200,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _apply_loaded_project(self, loaded: ProjectState) -> None:
         self.project = loaded
@@ -1032,33 +1168,37 @@ class MainWindow(QMainWindow):
         self.dubbing_table.set_segments([])
 
     def _open_saved_project_picker(self) -> None:
-        """Modern SQLite3 Project History dialog with Open, Remove Selected, and Clear All History."""
+        """Fluent SQLite3 Project History dialog with Open, Remove Selected, and Clear All History."""
         dlg = QDialog(self)
         dlg.setWindowTitle("Project History (SQLite3) — Dub by OP")
-        dlg.setFixedSize(720, 440)
+        dlg.setFixedSize(760, 480)
+        pal = dlg.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor("#202020") if isDarkTheme() else QColor("#F3F3F3"))
+        dlg.setPalette(pal)
+        dlg.setAutoFillBackground(True)
+        apply_dark_titlebar(dlg)
 
         lay = QVBoxLayout(dlg)
-        lay.setContentsMargins(14, 14, 14, 14)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
 
-        hdr = QLabel("Saved Projects History")
-        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
-        sub = QLabel("Double-click a project to open, or remove old project history & cached workspaces.")
-        sub.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        lay.addWidget(hdr)
-        lay.addWidget(sub)
+        lay.addWidget(SubtitleLabel("Saved Projects History", dlg))
+        lay.addWidget(CaptionLabel("Double-click a project to open, or remove old project history & cached workspaces.", dlg))
 
-        tbl = QTableWidget(0, 3, dlg)
+        tbl = TableWidget(dlg)
+        tbl.setColumnCount(3)
+        tbl.setRowCount(0)
+        tbl.setBorderVisible(True)
+        tbl.setBorderRadius(8)
         tbl.setHorizontalHeaderLabels(["Project Name", "Last Updated", "Source Video"])
         tbl.verticalHeader().setVisible(False)
         tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        tbl.setAlternatingRowColors(True)
         tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        tbl.setColumnWidth(1, 150)
+        tbl.setColumnWidth(1, 160)
         lay.addWidget(tbl, 1)
 
         projects_ref: list[dict] = []
@@ -1097,13 +1237,14 @@ class MainWindow(QMainWindow):
                 return
             proj = projects_ref[row]
             pid = proj["id"]
-            ans = QMessageBox.question(
-                dlg,
+            box = MessageBox(
                 "Remove History",
                 f"Delete saved project '{proj['name']}' and its temporary workspace files?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                dlg,
             )
-            if ans != QMessageBox.StandardButton.Yes:
+            box.yesButton.setText("Delete")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
                 return
             if self.project.id == pid:
                 self._reset_empty_workspace()
@@ -1117,13 +1258,14 @@ class MainWindow(QMainWindow):
         def _clear_all() -> None:
             if not projects_ref:
                 return
-            ans = QMessageBox.question(
-                dlg,
+            box = MessageBox(
                 "Clear All History",
                 f"Remove ALL {len(projects_ref)} saved project(s) from SQLite3 history and delete their temporary workspaces?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                dlg,
             )
-            if ans != QMessageBox.StandardButton.Yes:
+            box.yesButton.setText("Clear All")
+            box.cancelButton.setText("Cancel")
+            if not box.exec():
                 return
             self._reset_empty_workspace()
             self.settings.last_project_id = ""
@@ -1133,31 +1275,17 @@ class MainWindow(QMainWindow):
             _reload_table()
 
         btn_row = QHBoxLayout()
-        btn_remove = QPushButton("Remove Selected")
-        btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_remove.setStyleSheet(
-            "QPushButton { background: #3F1D2B; color: #FDA4AF; border: 1px solid #881337; border-radius: 6px; padding: 6px 12px; font-weight: 600; }"
-            "QPushButton:hover { background: #881337; color: #FFFFFF; }"
-        )
+        btn_row.setSpacing(8)
+        btn_remove = PushButton(FluentIcon.DELETE, "Remove Selected", dlg)
         btn_remove.clicked.connect(_remove_selected)
 
-        btn_clear = QPushButton("Clear All History")
-        btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_clear.setStyleSheet(
-            "QPushButton { background: #1E293B; color: #FCA5A5; border: 1px solid #7F1D1D; border-radius: 6px; padding: 6px 12px; }"
-            "QPushButton:hover { background: #7F1D1D; color: #FFFFFF; }"
-        )
+        btn_clear = PushButton(FluentIcon.DELETE, "Clear All History", dlg)
         btn_clear.clicked.connect(_clear_all)
 
-        btn_open = QPushButton("Open Project")
-        btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open.setStyleSheet(
-            "QPushButton { background: #0284C7; color: #FFFFFF; border-radius: 6px; padding: 6px 16px; font-weight: 700; }"
-            "QPushButton:hover { background: #0369A1; }"
-        )
+        btn_open = PrimaryPushButton(FluentIcon.FOLDER, "Open Project", dlg)
         btn_open.clicked.connect(_open_selected)
 
-        btn_close = QPushButton("Close")
+        btn_close = PushButton("Close", dlg)
         btn_close.clicked.connect(dlg.reject)
 
         btn_row.addWidget(btn_remove)
@@ -1180,19 +1308,23 @@ class MainWindow(QMainWindow):
         self.cmb_batch_preset.addItems(names)
 
     def _save_current_preset(self) -> None:
-        name, ok = QInputDialog.getText(self, "Save Design/Brand/Voice Preset", "Preset Name:")
-        if not ok or not name.strip():
+        dlg = _PresetNameDialog(self)
+        if not dlg.exec():
+            return
+        name = dlg.nameEdit.text().strip()
+        if not name:
             return
         male_v, female_v = self._resolved_voices()
         self.project_store.save_preset(
-            name=name.strip(),
+            name=name,
             design=self.project.design,
             male_voice=male_v,
             female_voice=female_v,
             target_language=str(self.cmb_tgt_lang.currentData() or "km"),
         )
         self._refresh_preset_dropdowns()
-        self._log(f"Saved studio preset: {name.strip()}")
+        self._log(f"Saved studio preset: {name}")
+        InfoBar.success("Preset Saved", f"Saved studio preset '{name}'.", duration=2200, parent=self)
 
     def _load_selected_preset(self) -> None:
         name = self.cmb_presets.currentText()
@@ -1204,28 +1336,22 @@ class MainWindow(QMainWindow):
         self.project.design = data["design"]  # type: ignore[assignment]
         self.preview_original.apply_design(self.project.design)
         self._log(f"Loaded studio preset: {name}")
+        InfoBar.success("Preset Loaded", f"Applied preset '{name}'.", duration=2000, parent=self)
 
     def _delete_selected_preset(self) -> None:
         name = self.cmb_presets.currentText()
         if name:
             self.project_store.delete_preset(name)
             self._refresh_preset_dropdowns()
+            InfoBar.warning("Preset Deleted", f"Deleted preset '{name}'.", duration=2000, parent=self)
 
     def _set_status(self, text: str, state: str = "ready") -> None:
-        colors = {
-            "ready": "#34D399",
-            "busy": "#38BDF8",
-            "done": "#34D399",
-            "warn": "#FBBF24",
-        }
-        col = colors.get(state, "#94A3B8")
         self.lbl_status.setText(text)
-        self.lbl_status.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600; border: none;")
 
     # ------------------------------------------------------------------ Background Task Runner
     def _start_worker(self, fn: Callable, on_success: Callable[[object], None]) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
-            QMessageBox.information(self, "Busy", "Another studio task is currently running.")
+            InfoBar.warning("Busy", "Another studio task is currently running.", duration=2500, parent=self)
             return
         self._set_busy(True)
         self._set_status("● Processing...", "busy")
@@ -1273,13 +1399,14 @@ class MainWindow(QMainWindow):
         self._show_friendly_error("Unable to Complete Action", friendly_msg, technical_details)
 
     def _show_friendly_error(self, title: str, message: str, technical_details: str = "") -> None:
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle(f"{APP_NAME} — {title}")
-        box.setText(message)
+        body = message
         if technical_details:
-            box.setDetailedText(technical_details)
-        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+            tail = technical_details.strip().splitlines()[-1] if technical_details.strip() else ""
+            if tail and tail not in message:
+                body = f"{message}\n\nDetails: {tail}"
+        box = MessageBox(f"{APP_NAME} — {title}", body, self)
+        box.cancelButton.hide()
+        box.yesButton.setText("OK")
         box.exec()
 
     def _refresh_readiness_badges(self) -> None:
@@ -1303,20 +1430,9 @@ class MainWindow(QMainWindow):
         else:
             tr_ok = len(self.key_pool.store.get_keys(prov)) > 0
 
-        def _fmt(name: str, ok: bool, hint: str) -> tuple[str, str]:
-            if ok:
-                return f"● {name}: Ready", "color: #34D399; font-size: 11px; border: none;"
-            return f"○ {name}: {hint}", "color: #FBBF24; font-size: 11px; border: none;"
-
-        t1, s1 = _fmt("Vocals", sep_ok, "Download in Models")
-        t2, s2 = _fmt("STT", stt_ok, "Download in Models")
-        t3, s3 = _fmt("Translate", tr_ok, tr_hint)
-        self.lbl_ready_sep.setText(t1)
-        self.lbl_ready_sep.setStyleSheet(s1)
-        self.lbl_ready_stt.setText(t2)
-        self.lbl_ready_stt.setStyleSheet(s2)
-        self.lbl_ready_tr.setText(t3)
-        self.lbl_ready_tr.setStyleSheet(s3)
+        self.lbl_ready_sep.setText("● Vocals: Ready" if sep_ok else "○ Vocals: Download in Models")
+        self.lbl_ready_stt.setText("● STT: Ready" if stt_ok else "○ STT: Download in Models")
+        self.lbl_ready_tr.setText("● Translate: Ready" if tr_ok else f"○ Translate: {tr_hint}")
 
     def _ensure_model_ready(self, model_id: str, step_num: int, feature_name: str) -> bool:
         """Proactively guide users to download a missing AI model instead of throwing a raw traceback."""
@@ -1327,25 +1443,17 @@ class MainWindow(QMainWindow):
         model_label = spec.name if spec else model_id
         size_hint = f" (~{spec.size_mb} MB)" if spec else ""
 
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle(f"{APP_NAME} — Setup Required")
-        box.setText(f"<b>{model_label}</b>{size_hint} is required for {feature_name}.")
-        box.setInformativeText(
+        box = MessageBox(
+            f"{APP_NAME} — Setup Required",
+            f"{model_label}{size_hint} is required for {feature_name}.\n\n"
             "This model is downloaded on demand so the base installer stays lightweight. "
-            "Click 'Download Now' to install it automatically — progress is resumable anytime."
+            "Click 'Download Now' to install it automatically — progress runs in the background and is resumable anytime.",
+            self,
         )
-        btn_dl = box.addButton("Download Now", QMessageBox.ButtonRole.AcceptRole)
-        btn_mgr = box.addButton("Open Model Manager", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-
-        clicked = box.clickedButton()
-        if clicked == btn_dl:
+        box.yesButton.setText("Download Now")
+        box.cancelButton.setText("Cancel")
+        if box.exec():
             self._open_model_manager(initial_step=step_num, auto_download_model_id=model_id)
-            return self.model_manager.is_installed(model_id)
-        if clicked == btn_mgr:
-            self._open_model_manager(initial_step=step_num)
             return self.model_manager.is_installed(model_id)
         return False
 
@@ -1367,17 +1475,15 @@ class MainWindow(QMainWindow):
                 self.local_server.start()
             if self.local_server is not None and self.local_server.active_slot_count() > 0:
                 return True
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Information)
-            box.setWindowTitle(f"{APP_NAME} — Web Account Required")
-            box.setText("No active account slot is logged into the Local Web API Server.")
-            box.setInformativeText(
-                "Open Providers → Web Accounts (15) to log into at least one isolated slot (gemini_acc_0..gemini_acc_14)."
+            box = MessageBox(
+                f"{APP_NAME} — Web Account Required",
+                "No active account slot is logged into the Local Web API Server.\n\n"
+                "Open Providers → Web Accounts (15) to log into at least one isolated slot (gemini_acc_0..gemini_acc_14).",
+                self,
             )
-            btn_open = box.addButton("Open Web Accounts", QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-            box.exec()
-            if box.clickedButton() == btn_open:
+            box.yesButton.setText("Open Web Accounts")
+            box.cancelButton.setText("Cancel")
+            if box.exec():
                 self._open_providers_dialog(initial_page=1)
                 return self.local_server is not None and self.local_server.active_slot_count() > 0
             return False
@@ -1386,18 +1492,16 @@ class MainWindow(QMainWindow):
         if self.key_pool.store.get_keys(prov):
             return True
 
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Information)
-        box.setWindowTitle(f"{APP_NAME} — API Key Required")
-        box.setText(f"No API key is configured for <b>{prov.upper()}</b>.")
-        box.setInformativeText(
+        box = MessageBox(
+            f"{APP_NAME} — API Key Required",
+            f"No API key is configured for {prov.upper()}.\n\n"
             "Add one or more API keys in Providers (saved securely in Windows Credential Manager), "
-            "or switch to Google Translate (Free / No Key)."
+            "or switch to Local Web Gemini / Google Translate.",
+            self,
         )
-        btn_open = box.addButton("Open Providers", QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() == btn_open:
+        box.yesButton.setText("Open Providers")
+        box.cancelButton.setText("Cancel")
+        if box.exec():
             self._open_providers_dialog()
             new_prov = self.settings.active_translation_provider
             if new_prov == "local_web_api":
@@ -1816,7 +1920,13 @@ class MainWindow(QMainWindow):
                 self.preview_design.load_video(str(mp4_path), out_info.width, out_info.height, out_info.duration)
             except Exception as exc:
                 self._log(f"Exported MP4 loaded warning: {exc}")
-            QMessageBox.information(self, "Export Complete", f"Saved dubbed video:\n{mp4_path}")
+            InfoBar.success(
+                "Export Complete",
+                f"Saved dubbed video: {Path(str(mp4_path)).name}",
+                duration=4000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
 
         self._start_worker(_work, _done)
 
@@ -1955,6 +2065,13 @@ class MainWindow(QMainWindow):
     def _on_background_model_downloaded(self, model_id: str) -> None:
         self._log(f"Model download complete: {model_id}")
         self._refresh_readiness_badges()
+        InfoBar.success(
+            "Model Ready",
+            f"Finished downloading '{model_id}' in the background.",
+            duration=3000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _on_background_model_download_failed(self, model_id: str, error: str) -> None:
         self._log(f"Model download stopped ({model_id}): {error}")
@@ -1991,7 +2108,7 @@ class MainWindow(QMainWindow):
 
     def _log(self, text: str) -> None:
         if hasattr(self, "txt_log"):
-            self.txt_log.append(text)
+            self.txt_log.appendPlainText(text)
         logger.info("%s", text)
 
     def closeEvent(self, event) -> None:

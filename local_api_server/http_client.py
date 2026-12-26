@@ -41,6 +41,9 @@ from local_api_server.storage import CookieRecord, FernetCookieStore, SlotSessio
 logger = logging.getLogger("local_api_server.http_client")
 
 
+GOOGLE_ROTATE_COOKIES_URL = "https://accounts.google.com/RotateCookies"
+
+
 class WebClientError(RuntimeError):
     """Base error for direct web HTTP inference failures."""
 
@@ -373,9 +376,26 @@ class DirectWebHTTPClient:
             encrypted_file_valid=encrypted_ok,
         )
 
-    async def keep_alive_ping(self) -> Tuple[bool, str]:
-        """Send a lightweight HTTP/2 keep-alive ping to refresh dynamic tokens and capture rotated cookies."""
+    async def rotate_cookies(self) -> bool:
+        """Call Google's RotateCookies endpoint to refresh short-lived __Secure-1PSIDTS cookies."""
+        client = self._ensure_client()
         try:
+            resp = await client.post(
+                GOOGLE_ROTATE_COOKIES_URL,
+                content='[000,"-0000000000000000000"]',
+                headers={"Content-Type": "application/json"},
+                timeout=self._config.bootstrap_timeout,
+            )
+            return self._capture_rotated_cookies(resp)
+        except httpx.HTTPError as exc:
+            logger.debug("RotateCookies failed for %s: %s", self.slot_id, exc)
+            return False
+
+    async def keep_alive_ping(self) -> Tuple[bool, str]:
+        """Send lightweight RotateCookies + HTTP/2 keep-alive ping to prevent session timeout
+        and persist any rotated cookies into encrypted storage."""
+        try:
+            await self.rotate_cookies()
             tokens = await self.bootstrap_session(force=True)
             return True, f"Keep-alive OK (bl={tokens.bl[:28]}, rotations={self._cookie_rotation_count})"
         except AuthExpiredError as exc:
@@ -514,8 +534,28 @@ class DirectWebHTTPClient:
             email = extracted.get("email")
 
             if not (at_token and bl_token and fsid_token):
+                # Attempt automatic __Secure-1PSIDTS rotation once before declaring session expired
+                if await self.rotate_cookies():
+                    try:
+                        retry_resp = await client.get(
+                            GEMINI_APP_URL,
+                            timeout=self._config.bootstrap_timeout,
+                            headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                        )
+                        self._capture_rotated_cookies(retry_resp)
+                        extracted = extract_session_tokens_from_html(retry_resp.text)
+                        at_token = extracted.get("at", "")
+                        bl_token = extracted.get("bl", "")
+                        fsid_token = extracted.get("f.sid", "")
+                        raw_hash = (extracted.get("modelHash") or "").strip()
+                        model_hash = "" if raw_hash in LEGACY_STALE_MODEL_HASHES else raw_hash
+                        email = extracted.get("email") or email
+                    except httpx.HTTPError:
+                        pass
+
+            if not (at_token and bl_token and fsid_token):
                 raise AuthExpiredError(
-                    f"Missing dynamic session tokens (at/bl/f.sid) in bootstrap response for {self.slot_id}."
+                    f"Session expired for {self.slot_id} (missing at/bl/f.sid tokens). Please Re-Login this slot."
                 )
 
             if email:

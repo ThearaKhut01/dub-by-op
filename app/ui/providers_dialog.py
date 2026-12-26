@@ -1,5 +1,5 @@
 # app/ui/providers_dialog.py
-"""Fixed-size modern left-sidebar Providers dialog ('Keys & endpoints', 'Live Monitor') with zero window-size jumping."""
+"""Fluent Design Providers dialog ('Keys & Endpoints', 'Web Accounts (15)', 'Live Monitor') and Web Gemini Assist dialog."""
 
 from __future__ import annotations
 
@@ -7,24 +7,41 @@ import webbrowser
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QMessageBox,
-    QPushButton,
     QStackedWidget,
-    QTableWidget,
     QTableWidgetItem,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
+)
+from qfluentwidgets import (
+    BodyLabel,
+    CaptionLabel,
+    CardWidget,
+    ComboBox,
+    ElevatedCardWidget,
+    FluentIcon,
+    InfoBar,
+    InfoBarPosition,
+    LineEdit,
+    ListWidget,
+    MessageBox,
+    PasswordLineEdit,
+    PrimaryPushButton,
+    PushButton,
+    StrongBodyLabel,
+    SubtitleLabel,
+    TableWidget,
+    TextEdit,
+    ToolTipFilter,
+    ToolTipPosition,
+    TransparentToolButton,
+    isDarkTheme,
 )
 
 from app.core.config import AppSettings, StoragePaths
@@ -36,8 +53,21 @@ from app.engines.translator import (
     build_web_gemini_prompt,
     parse_web_gemini_reply,
 )
+from app.ui.window_chrome import apply_dark_titlebar
 
 WEB_GEMINI_URL = "https://gemini.google.com/app"
+
+
+def _apply_fluent_dialog_surface(dialog: QDialog) -> None:
+    """Match dialog window surface to the active Fluent Dark/Light theme without global QSS."""
+    pal = dialog.palette()
+    bg = QColor("#202020") if isDarkTheme() else QColor("#F3F3F3")
+    fg = QColor("#F8FAFC") if isDarkTheme() else QColor("#1E293B")
+    pal.setColor(QPalette.ColorRole.Window, bg)
+    pal.setColor(QPalette.ColorRole.WindowText, fg)
+    dialog.setPalette(pal)
+    dialog.setAutoFillBackground(True)
+    apply_dark_titlebar(dialog)
 
 
 class _SlotLoginWorker(QThread):
@@ -57,7 +87,7 @@ class _SlotLoginWorker(QThread):
 
 
 class ProvidersDialog(QDialog):
-    """Fixed-size dialog for API keys, 15-slot Local Web HTTP/2 accounts, and live cooldown monitor."""
+    """Fluent Design dialog for API keys, 15-slot Local Web HTTP/2 accounts, and live cooldown monitor."""
 
     def __init__(
         self,
@@ -76,23 +106,30 @@ class ProvidersDialog(QDialog):
         self._login_worker: Optional[_SlotLoginWorker] = None
 
         self.setWindowTitle("Translation Providers — Dub by OP")
-        # Fixed size prevents any window-size jumping when switching sidebar pages
-        self.setFixedSize(820, 560)
+        self.setFixedSize(880, 600)
+        _apply_fluent_dialog_surface(self)
 
         root = QHBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(12)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(14)
 
-        # Left sidebar
-        self.sidebar = QListWidget()
+        # Left sidebar card
+        side_card = CardWidget(self)
+        side_card.setFixedWidth(200)
+        side_lay = QVBoxLayout(side_card)
+        side_lay.setContentsMargins(12, 14, 12, 12)
+        side_lay.setSpacing(10)
+        side_lay.addWidget(StrongBodyLabel("Providers", side_card))
+
+        self.sidebar = ListWidget(side_card)
         self.sidebar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.sidebar.setFixedWidth(185)
-        self.sidebar.addItems(["Keys & endpoints", "Web Accounts (15)", "Live Monitor"])
+        self.sidebar.addItems(["Keys & Endpoints", "Web Accounts (15)", "Live Monitor"])
         self.sidebar.currentRowChanged.connect(self._switch_page)
-        root.addWidget(self.sidebar)
+        side_lay.addWidget(self.sidebar, 1)
+        root.addWidget(side_card)
 
         # Right stacked content
-        self.stack = QStackedWidget()
+        self.stack = QStackedWidget(self)
         self.stack.addWidget(self._build_keys_page())
         self.stack.addWidget(self._build_web_accounts_page())
         self.stack.addWidget(self._build_monitor_page())
@@ -124,65 +161,66 @@ class ProvidersDialog(QDialog):
             self._refresh_monitor()
 
     def _build_keys_page(self) -> QWidget:
-        page = QWidget()
+        page = ElevatedCardWidget(self)
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
 
-        title = QLabel("Keys & Endpoints (Windows Credential Manager)")
-        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
-        lay.addWidget(title)
+        lay.addWidget(SubtitleLabel("Keys & Endpoints", page))
+        lay.addWidget(CaptionLabel("API keys are encrypted in Windows Credential Manager with automatic multi-key failover.", page))
 
         form = QFormLayout()
-        self.cmb_provider = QComboBox()
-        self.cmb_provider.addItem("Local Web Gemini (15-Slot HTTP/2)", "local_web_api")
-        self.cmb_provider.addItem("Google Gemini API", "gemini")
-        self.cmb_provider.addItem("Web Gemini Chat (Free Copy / Paste)", "web_gemini")
-        self.cmb_provider.addItem("OpenAI", "openai")
-        self.cmb_provider.addItem("Custom OpenAI-Compatible", "custom_openai")
-        self.cmb_provider.addItem("Google Translate (Free / No Key)", "google_translate")
-        self.cmb_provider.addItem("Offline Qwen3 4B GGUF", "offline_qwen3")
+        form.setSpacing(10)
+        self.cmb_provider = ComboBox(page)
+        self.cmb_provider.addItem("Local Web Gemini (15-Slot HTTP/2)", userData="local_web_api")
+        self.cmb_provider.addItem("Google Gemini API", userData="gemini")
+        self.cmb_provider.addItem("Web Gemini Chat (Free Copy / Paste)", userData="web_gemini")
+        self.cmb_provider.addItem("OpenAI", userData="openai")
+        self.cmb_provider.addItem("Custom OpenAI-Compatible", userData="custom_openai")
+        self.cmb_provider.addItem("Google Translate (Free / No Key)", userData="google_translate")
+        self.cmb_provider.addItem("Offline Qwen3 4B GGUF", userData="offline_qwen3")
 
         idx = self.cmb_provider.findData(self.settings.active_translation_provider)
         if idx >= 0:
             self.cmb_provider.setCurrentIndex(idx)
         self.cmb_provider.currentIndexChanged.connect(self._load_provider_keys)
 
-        self.ed_model = QLineEdit()
-        self.ed_base_url = QLineEdit(self.settings.custom_openai_base_url)
-        form.addRow("Active Provider:", self.cmb_provider)
-        form.addRow("Model Name:", self.ed_model)
-        form.addRow("Custom Base URL:", self.ed_base_url)
+        self.ed_model = LineEdit(page)
+        self.ed_base_url = LineEdit(page)
+        self.ed_base_url.setText(self.settings.custom_openai_base_url)
+        form.addRow(BodyLabel("Active Provider:", page), self.cmb_provider)
+        form.addRow(BodyLabel("Model Name:", page), self.ed_model)
+        form.addRow(BodyLabel("Base URL:", page), self.ed_base_url)
         lay.addLayout(form)
 
         # Multi-key input row
         add_row = QHBoxLayout()
-        self.ed_new_key = QLineEdit()
-        self.ed_new_key.setEchoMode(QLineEdit.EchoMode.Password)
+        add_row.setSpacing(8)
+        self.ed_new_key = PasswordLineEdit(page)
         self.ed_new_key.setPlaceholderText("Paste API key (stored securely in Windows Credential Manager)...")
-        btn_add = QPushButton("Add Key")
+        btn_add = PushButton(FluentIcon.ADD, "Add Key", page)
         btn_add.clicked.connect(self._add_key)
         add_row.addWidget(self.ed_new_key, 1)
         add_row.addWidget(btn_add)
         lay.addLayout(add_row)
 
-        self.tbl_keys = QTableWidget(0, 3)
+        self.tbl_keys = TableWidget(page)
+        self.tbl_keys.setColumnCount(3)
+        self.tbl_keys.setRowCount(0)
+        self.tbl_keys.setBorderVisible(True)
+        self.tbl_keys.setBorderRadius(8)
         self.tbl_keys.setHorizontalHeaderLabels(["#", "Stored Key (Masked)", "Action"])
         self.tbl_keys.verticalHeader().setVisible(False)
         self.tbl_keys.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.tbl_keys.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.tbl_keys.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        self.tbl_keys.setColumnWidth(0, 40)
-        self.tbl_keys.setColumnWidth(2, 90)
+        self.tbl_keys.setColumnWidth(0, 44)
+        self.tbl_keys.setColumnWidth(2, 96)
         lay.addWidget(self.tbl_keys, 1)
 
         footer = QHBoxLayout()
-        note = QLabel("Multiple keys auto-failover on HTTP 429 / 401 / 402 / 5xx with per-key cooldown.")
-        note.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        btn_save = QPushButton("Save Settings")
-        btn_save.setStyleSheet(
-            "QPushButton { background: #0284C7; color: #FFFFFF; border-radius: 6px; padding: 6px 16px; font-weight: 600; }"
-        )
+        note = CaptionLabel("Multiple keys auto-failover on HTTP 429 / 401 / 402 / 5xx with per-key cooldown.", page)
+        btn_save = PrimaryPushButton(FluentIcon.SAVE, "Save Settings", page)
         btn_save.clicked.connect(self._save_settings)
         footer.addWidget(note)
         footer.addStretch(1)
@@ -191,46 +229,45 @@ class ProvidersDialog(QDialog):
         return page
 
     def _build_web_accounts_page(self) -> QWidget:
-        page = QWidget()
+        page = ElevatedCardWidget(self)
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
 
         hdr_row = QHBoxLayout()
-        title = QLabel("Local Web API — 15 Isolated Account Slots")
-        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
-        self.lbl_server_status = QLabel("● Checking...")
-        self.lbl_server_status.setStyleSheet("color: #94A3B8; font-size: 11px; font-weight: 600;")
-        hdr_row.addWidget(title)
+        hdr_row.addWidget(SubtitleLabel("Local Web API — 15 Isolated Slots", page))
         hdr_row.addStretch(1)
+        self.lbl_server_status = CaptionLabel("Checking...", page)
         hdr_row.addWidget(self.lbl_server_status)
         lay.addLayout(hdr_row)
 
         ctrl_row = QHBoxLayout()
-        ctrl_row.addWidget(QLabel("Login Browser:"))
-        self.cmb_web_browser = QComboBox()
-        self.cmb_web_browser.addItem("Auto (Chrome / Opera)", "auto")
-        self.cmb_web_browser.addItem("Google Chrome", "chrome")
-        self.cmb_web_browser.addItem("Opera", "opera")
+        ctrl_row.setSpacing(8)
+        ctrl_row.addWidget(BodyLabel("Browser:", page))
+        self.cmb_web_browser = ComboBox(page)
+        self.cmb_web_browser.addItem("Auto (Chrome / Opera)", userData="auto")
+        self.cmb_web_browser.addItem("Google Chrome", userData="chrome")
+        self.cmb_web_browser.addItem("Opera", userData="opera")
         b_idx = self.cmb_web_browser.findData(self.settings.local_web_browser)
         if b_idx >= 0:
             self.cmb_web_browser.setCurrentIndex(b_idx)
         ctrl_row.addWidget(self.cmb_web_browser)
 
-        self.btn_start_local_server = QPushButton("Start Server")
+        self.btn_start_local_server = PushButton(FluentIcon.PLAY, "Start Server", page)
         self.btn_start_local_server.clicked.connect(self._ensure_local_server_started)
         ctrl_row.addWidget(self.btn_start_local_server)
 
-        btn_use_local = QPushButton("Set as Active Provider")
-        btn_use_local.setStyleSheet(
-            "QPushButton { background: #0284C7; color: #FFFFFF; border-radius: 6px; padding: 5px 12px; font-weight: 600; }"
-        )
+        btn_use_local = PrimaryPushButton(FluentIcon.CHECKBOX, "Set as Active Provider", page)
         btn_use_local.clicked.connect(self._activate_local_web_provider)
         ctrl_row.addStretch(1)
         ctrl_row.addWidget(btn_use_local)
         lay.addLayout(ctrl_row)
 
-        self.tbl_slots = QTableWidget(0, 5)
+        self.tbl_slots = TableWidget(page)
+        self.tbl_slots.setColumnCount(5)
+        self.tbl_slots.setRowCount(0)
+        self.tbl_slots.setBorderVisible(True)
+        self.tbl_slots.setBorderRadius(8)
         self.tbl_slots.setHorizontalHeaderLabels(["Slot", "Verified Gmail", "Status", "Rot / Req", "Action"])
         self.tbl_slots.verticalHeader().setVisible(False)
         self.tbl_slots.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -238,18 +275,43 @@ class ProvidersDialog(QDialog):
         self.tbl_slots.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self.tbl_slots.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.tbl_slots.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
-        self.tbl_slots.setColumnWidth(0, 108)
-        self.tbl_slots.setColumnWidth(2, 95)
-        self.tbl_slots.setColumnWidth(3, 78)
-        self.tbl_slots.setColumnWidth(4, 128)
+        self.tbl_slots.setColumnWidth(0, 112)
+        self.tbl_slots.setColumnWidth(2, 102)
+        self.tbl_slots.setColumnWidth(3, 80)
+        self.tbl_slots.setColumnWidth(4, 134)
         lay.addWidget(self.tbl_slots, 1)
 
-        self.lbl_slot_hint = QLabel(
-            "Each slot uses an isolated temporary browser profile (deleted after login), Fernet-encrypted cookies, and duplicate-Gmail rejection."
+        self.lbl_slot_hint = CaptionLabel(
+            "Each slot uses an isolated temp browser profile (deleted after login), Fernet-encrypted cookies, and duplicate-Gmail rejection.",
+            page,
         )
         self.lbl_slot_hint.setWordWrap(True)
-        self.lbl_slot_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
         lay.addWidget(self.lbl_slot_hint)
+        return page
+
+    def _build_monitor_page(self) -> QWidget:
+        page = ElevatedCardWidget(self)
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
+
+        lay.addWidget(SubtitleLabel("Live Monitor — Key Cooldowns & Failover Events", page))
+
+        self.tbl_health = TableWidget(page)
+        self.tbl_health.setColumnCount(5)
+        self.tbl_health.setRowCount(0)
+        self.tbl_health.setBorderVisible(True)
+        self.tbl_health.setBorderRadius(8)
+        self.tbl_health.setHorizontalHeaderLabels(["Provider", "Key", "Status", "Cooldown", "OK / Err"])
+        self.tbl_health.verticalHeader().setVisible(False)
+        self.tbl_health.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.tbl_health, 1)
+
+        self.txt_events = TextEdit(page)
+        self.txt_events.setReadOnly(True)
+        self.txt_events.setFixedHeight(160)
+        self.txt_events.setPlaceholderText("Live translation API requests and failover events appear here...")
+        lay.addWidget(self.txt_events)
         return page
 
     def _ensure_local_server_started(self) -> None:
@@ -257,6 +319,14 @@ class ProvidersDialog(QDialog):
             return
         self.local_server.start()
         self._refresh_web_accounts()
+        if self.local_server.is_running:
+            InfoBar.success(
+                "Local Server Running",
+                f"Listening on {self.local_server.base_url}",
+                duration=2500,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
 
     def _activate_local_web_provider(self) -> None:
         self.settings.active_translation_provider = "local_web_api"
@@ -265,14 +335,20 @@ class ProvidersDialog(QDialog):
         idx = self.cmb_provider.findData("local_web_api")
         if idx >= 0:
             self.cmb_provider.setCurrentIndex(idx)
-        self.lbl_slot_hint.setText("✓ Active translation provider set to Local Web Gemini (15-Slot HTTP/2).")
-        self.lbl_slot_hint.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+        self.lbl_slot_hint.setText("Active translation provider set to Local Web Gemini (15-Slot HTTP/2).")
+        InfoBar.success(
+            "Provider Activated",
+            "Local Web Gemini (15-Slot HTTP/2) is now active.",
+            duration=2500,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _refresh_web_accounts(self) -> None:
         if not hasattr(self, "tbl_slots"):
             return
         if self.local_server is None:
-            self.lbl_server_status.setText("○ Server Bridge Unavailable")
+            self.lbl_server_status.setText("Server Bridge Unavailable")
             self.tbl_slots.setRowCount(0)
             return
 
@@ -283,13 +359,11 @@ class ProvidersDialog(QDialog):
         base_url = str(status.get("base_url", "http://127.0.0.1:8000"))
 
         if running:
-            self.lbl_server_status.setText(f"● {base_url} | Active: {active}/15 (Healthy: {healthy})")
-            self.lbl_server_status.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+            self.lbl_server_status.setText(f"● {base_url}  |  Active: {active}/15 (Healthy: {healthy})")
             self.btn_start_local_server.setEnabled(False)
             self.btn_start_local_server.setText("Running")
         else:
-            self.lbl_server_status.setText(f"○ Offline | Stored Active: {active}/15")
-            self.lbl_server_status.setStyleSheet("color: #FBBF24; font-size: 11px; font-weight: 600;")
+            self.lbl_server_status.setText(f"○ Offline  |  Stored Active: {active}/15")
             self.btn_start_local_server.setEnabled(True)
             self.btn_start_local_server.setText("Start Server")
 
@@ -298,6 +372,7 @@ class ProvidersDialog(QDialog):
         self.tbl_slots.setRowCount(len(slots))
 
         for row, info in enumerate(slots):
+            self.tbl_slots.setRowHeight(row, 40)
             sid = str(info.get("slot_id", ""))
             email = str(info.get("email") or "—")
             is_active = bool(info.get("active"))
@@ -320,20 +395,22 @@ class ProvidersDialog(QDialog):
             self.tbl_slots.setItem(row, 2, QTableWidgetItem(state_txt))
             self.tbl_slots.setItem(row, 3, QTableWidgetItem(f"{rot} / {reqs}"))
 
-            cell = QWidget()
+            cell = QWidget(self.tbl_slots)
             cell_lay = QHBoxLayout(cell)
             cell_lay.setContentsMargins(2, 2, 2, 2)
             cell_lay.setSpacing(4)
 
-            btn_login = QPushButton("Re-Login" if is_active else "Login")
+            btn_login = PushButton("Re-Login" if is_active else "Login", cell)
+            btn_login.setFixedHeight(28)
             btn_login.setEnabled(not login_busy)
             btn_login.clicked.connect(lambda _=False, s=sid: self._start_slot_login(s))
             cell_lay.addWidget(btn_login)
 
             if is_active:
-                btn_rm = QPushButton("✕")
-                btn_rm.setFixedWidth(26)
+                btn_rm = TransparentToolButton(FluentIcon.DELETE, cell)
+                btn_rm.setFixedSize(28, 28)
                 btn_rm.setToolTip(f"Remove {sid} encrypted session")
+                btn_rm.installEventFilter(ToolTipFilter(btn_rm, 300, ToolTipPosition.TOP))
                 btn_rm.setEnabled(not login_busy)
                 btn_rm.clicked.connect(lambda _=False, s=sid: self._remove_slot(s))
                 cell_lay.addWidget(btn_rm)
@@ -352,7 +429,6 @@ class ProvidersDialog(QDialog):
         self.lbl_slot_hint.setText(
             f"Launching isolated {browser} browser for {slot_id}... Sign into Google/Gemini in the window that opens."
         )
-        self.lbl_slot_hint.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 600;")
 
         self._login_worker = _SlotLoginWorker(self.local_server, slot_id, browser, self)
         self._login_worker.finished_login.connect(self._on_slot_login_done)
@@ -363,43 +439,34 @@ class ProvidersDialog(QDialog):
         self._login_worker = None
         self._refresh_web_accounts()
         if ok:
-            self.lbl_slot_hint.setText(f"✓ {message}")
-            self.lbl_slot_hint.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600;")
+            self.lbl_slot_hint.setText(message)
+            InfoBar.success(
+                f"Slot Activated — {slot_id}",
+                message,
+                duration=3000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
         else:
-            self.lbl_slot_hint.setText(f"✕ {message}")
-            self.lbl_slot_hint.setStyleSheet("color: #F87171; font-size: 11px; font-weight: 600;")
-            QMessageBox.warning(self, f"Slot Login Rejected — {slot_id}", message)
+            self.lbl_slot_hint.setText(message)
+            box = MessageBox(f"Slot Login Rejected — {slot_id}", message, self)
+            box.cancelButton.hide()
+            box.yesButton.setText("OK")
+            box.exec()
 
     def _remove_slot(self, slot_id: str) -> None:
         if self.local_server is None:
             return
         self.local_server.remove_slot(slot_id)
         self.lbl_slot_hint.setText(f"Removed encrypted session for {slot_id}.")
-        self.lbl_slot_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
         self._refresh_web_accounts()
-
-    def _build_monitor_page(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(8)
-
-        title = QLabel("Live Monitor — Key Cooldowns & Failover Events")
-        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
-        lay.addWidget(title)
-
-        self.tbl_health = QTableWidget(0, 5)
-        self.tbl_health.setHorizontalHeaderLabels(["Provider", "Key", "Status", "Cooldown", "OK / Err"])
-        self.tbl_health.verticalHeader().setVisible(False)
-        self.tbl_health.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        lay.addWidget(self.tbl_health, 1)
-
-        self.txt_events = QTextEdit()
-        self.txt_events.setReadOnly(True)
-        self.txt_events.setFixedHeight(160)
-        self.txt_events.setPlaceholderText("Live translation API requests and failover events appear here...")
-        lay.addWidget(self.txt_events)
-        return page
+        InfoBar.warning(
+            "Slot Removed",
+            f"Deleted encrypted session for {slot_id}.",
+            duration=2500,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self,
+        )
 
     def _current_provider(self) -> str:
         return str(self.cmb_provider.currentData() or "gemini")
@@ -437,9 +504,11 @@ class ProvidersDialog(QDialog):
         keys = self.key_pool.store.get_keys(prov)
         self.tbl_keys.setRowCount(len(keys))
         for i, key in enumerate(keys):
+            self.tbl_keys.setRowHeight(i, 38)
             self.tbl_keys.setItem(i, 0, QTableWidgetItem(str(i + 1)))
             self.tbl_keys.setItem(i, 1, QTableWidgetItem(mask_api_key(key)))
-            btn_rm = QPushButton("Remove")
+            btn_rm = PushButton(FluentIcon.DELETE, "Remove", self.tbl_keys)
+            btn_rm.setFixedHeight(28)
             btn_rm.clicked.connect(lambda _=False, idx=i: self._remove_key(idx))
             self.tbl_keys.setCellWidget(i, 2, btn_rm)
 
@@ -450,6 +519,7 @@ class ProvidersDialog(QDialog):
         self.key_pool.store.add_key(self._current_provider(), k)
         self.ed_new_key.clear()
         self._load_provider_keys()
+        InfoBar.success("Key Saved", "Added key to Windows Credential Manager.", duration=2000, parent=self)
 
     def _remove_key(self, idx: int) -> None:
         self.key_pool.store.remove_key(self._current_provider(), idx)
@@ -491,7 +561,7 @@ class ProvidersDialog(QDialog):
 
 
 class WebGeminiAssistDialog(QDialog):
-    """Guided 2-step Web Gemini Chat assistant: Copy prompt -> Open gemini.google.com -> Paste reply into Dubbing Track."""
+    """Guided 2-step Fluent Web Gemini Chat assistant: Copy prompt -> Open gemini.google.com -> Paste reply."""
 
     def __init__(
         self,
@@ -506,85 +576,72 @@ class WebGeminiAssistDialog(QDialog):
         self._prompt = build_web_gemini_prompt(segments, target_lang=target_lang)
 
         self.setWindowTitle("Web Gemini Chat Assist — Dub by OP")
-        self.setFixedSize(780, 620)
+        self.setFixedSize(800, 640)
+        _apply_fluent_dialog_surface(self)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
 
-        hdr = QLabel(f"Web Gemini Chat — Free Assisted Translation ({len(segments)} lines)")
-        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
-        sub = QLabel(
-            "Step 1: Copy prompt & open gemini.google.com → Paste in Gemini Chat → "
-            "Step 2: Copy Gemini's reply and paste below."
+        root.addWidget(SubtitleLabel(f"Web Gemini Chat — Free Assisted Translation ({len(segments)} lines)", self))
+        sub = CaptionLabel(
+            "Step 1: Copy prompt & open gemini.google.com → Paste in Gemini Chat → Step 2: Copy Gemini's reply and paste below.",
+            self,
         )
         sub.setWordWrap(True)
-        sub.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        root.addWidget(hdr)
         root.addWidget(sub)
 
-        # Step 1: Generated prompt preview + Copy & Open button
+        # Step 1 card
+        card1 = CardWidget(self)
+        c1_lay = QVBoxLayout(card1)
+        c1_lay.setContentsMargins(14, 12, 14, 12)
+        c1_lay.setSpacing(8)
+
         s1_bar = QHBoxLayout()
-        lbl_s1 = QLabel("Step 1 — Prompt Ready for Web Gemini")
-        lbl_s1.setStyleSheet("font-weight: 700; color: #38BDF8; font-size: 12px;")
-        btn_copy_open = QPushButton("Copy Prompt && Open Gemini Web")
-        btn_copy_open.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_copy_open.setStyleSheet(
-            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7C3AED, stop:1 #0284C7); "
-            "color: #FFFFFF; font-weight: 700; border-radius: 6px; padding: 6px 14px; }"
-            "QPushButton:hover { background: #0284C7; }"
-        )
-        btn_copy_open.clicked.connect(self._copy_and_open)
-
-        btn_copy_only = QPushButton("Copy Prompt Only")
-        btn_copy_only.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_copy_only.clicked.connect(self._copy_only)
-
-        s1_bar.addWidget(lbl_s1)
+        s1_bar.addWidget(StrongBodyLabel("Step 1 — Prompt Ready for Web Gemini", card1))
         s1_bar.addStretch(1)
+        btn_copy_only = PushButton(FluentIcon.COPY, "Copy Prompt", card1)
+        btn_copy_only.clicked.connect(self._copy_only)
+        btn_copy_open = PrimaryPushButton(FluentIcon.GLOBE, "Copy && Open Gemini Web", card1)
+        btn_copy_open.clicked.connect(self._copy_and_open)
         s1_bar.addWidget(btn_copy_only)
         s1_bar.addWidget(btn_copy_open)
-        root.addLayout(s1_bar)
+        c1_lay.addLayout(s1_bar)
 
-        self.txt_prompt = QTextEdit()
+        self.txt_prompt = TextEdit(card1)
         self.txt_prompt.setReadOnly(True)
         self.txt_prompt.setPlainText(self._prompt)
-        self.txt_prompt.setFixedHeight(175)
-        root.addWidget(self.txt_prompt)
+        self.txt_prompt.setFixedHeight(165)
+        c1_lay.addWidget(self.txt_prompt)
+        root.addWidget(card1)
 
-        # Step 2: Paste Gemini reply + live validation
+        # Step 2 card
+        card2 = CardWidget(self)
+        c2_lay = QVBoxLayout(card2)
+        c2_lay.setContentsMargins(14, 12, 14, 12)
+        c2_lay.setSpacing(8)
+
         s2_bar = QHBoxLayout()
-        lbl_s2 = QLabel("Step 2 — Paste Gemini's Reply Here")
-        lbl_s2.setStyleSheet("font-weight: 700; color: #34D399; font-size: 12px;")
-        btn_paste = QPushButton("Paste from Clipboard")
-        btn_paste.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_paste.clicked.connect(self._paste_clipboard)
-        s2_bar.addWidget(lbl_s2)
+        s2_bar.addWidget(StrongBodyLabel("Step 2 — Paste Gemini's Reply Here", card2))
         s2_bar.addStretch(1)
+        btn_paste = PushButton(FluentIcon.PASTE, "Paste from Clipboard", card2)
+        btn_paste.clicked.connect(self._paste_clipboard)
         s2_bar.addWidget(btn_paste)
-        root.addLayout(s2_bar)
+        c2_lay.addLayout(s2_bar)
 
-        self.txt_reply = QTextEdit()
-        self.txt_reply.setPlaceholderText(
-            "Paste the JSON array or numbered lines returned by gemini.google.com here..."
-        )
+        self.txt_reply = TextEdit(card2)
+        self.txt_reply.setPlaceholderText("Paste the JSON array or numbered lines returned by gemini.google.com here...")
         self.txt_reply.textChanged.connect(self._validate_live)
-        root.addWidget(self.txt_reply, 1)
+        c2_lay.addWidget(self.txt_reply, 1)
+        root.addWidget(card2, 1)
 
-        # Footer status + Apply button
+        # Footer
         foot = QHBoxLayout()
-        self.lbl_check = QLabel(f"Waiting for {len(segments)} translated lines...")
-        self.lbl_check.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        btn_cancel = QPushButton("Cancel")
+        self.lbl_check = CaptionLabel(f"Waiting for {len(segments)} translated lines...", self)
+        btn_cancel = PushButton("Cancel", self)
         btn_cancel.clicked.connect(self.reject)
-        self.btn_apply = QPushButton("Apply to Dubbing Track")
+        self.btn_apply = PrimaryPushButton(FluentIcon.CHECKBOX, "Apply to Dubbing Track", self)
         self.btn_apply.setEnabled(False)
-        self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_apply.setStyleSheet(
-            "QPushButton { background: #059669; color: #FFFFFF; font-weight: 700; border-radius: 6px; padding: 7px 16px; }"
-            "QPushButton:hover { background: #047857; }"
-            "QPushButton:disabled { background: #1E293B; color: #475569; }"
-        )
         self.btn_apply.clicked.connect(self._apply_reply)
 
         foot.addWidget(self.lbl_check, 1)
@@ -595,13 +652,12 @@ class WebGeminiAssistDialog(QDialog):
     def _copy_only(self) -> None:
         QApplication.clipboard().setText(self._prompt)
         self.lbl_check.setText("Prompt copied to clipboard. Paste it into Gemini Web Chat.")
-        self.lbl_check.setStyleSheet("color: #38BDF8; font-size: 12px;")
+        InfoBar.success("Copied", "Prompt copied to clipboard.", duration=2000, parent=self)
 
     def _copy_and_open(self) -> None:
         QApplication.clipboard().setText(self._prompt)
         webbrowser.open(WEB_GEMINI_URL)
         self.lbl_check.setText("Prompt copied & opened gemini.google.com — paste there, then copy the reply back here.")
-        self.lbl_check.setStyleSheet("color: #38BDF8; font-size: 12px;")
 
     def _paste_clipboard(self) -> None:
         txt = QApplication.clipboard().text()
@@ -613,17 +669,14 @@ class WebGeminiAssistDialog(QDialog):
         if not raw:
             self.btn_apply.setEnabled(False)
             self.lbl_check.setText(f"Waiting for {len(self.segments)} translated lines...")
-            self.lbl_check.setStyleSheet("color: #94A3B8; font-size: 12px;")
             return
         try:
             parsed = parse_web_gemini_reply(raw, len(self.segments))
             self.btn_apply.setEnabled(True)
-            self.lbl_check.setText(f"✓ Matched {len(parsed)} / {len(self.segments)} lines — ready to apply.")
-            self.lbl_check.setStyleSheet("color: #34D399; font-weight: 600; font-size: 12px;")
+            self.lbl_check.setText(f"Matched {len(parsed)} / {len(self.segments)} lines — ready to apply.")
         except ValueError as exc:
             self.btn_apply.setEnabled(False)
             self.lbl_check.setText(str(exc))
-            self.lbl_check.setStyleSheet("color: #FBBF24; font-size: 12px;")
 
     def _apply_reply(self) -> None:
         try:
@@ -635,4 +688,7 @@ class WebGeminiAssistDialog(QDialog):
             self.applied_warnings = warnings
             self.accept()
         except Exception as exc:
-            QMessageBox.warning(self, "Could Not Parse Reply", str(exc))
+            box = MessageBox("Could Not Parse Reply", str(exc), self)
+            box.cancelButton.hide()
+            box.yesButton.setText("OK")
+            box.exec()
