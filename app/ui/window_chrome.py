@@ -9,12 +9,72 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QFont, QFontDatabase, QIcon, QPixmap
-from PySide6.QtWidgets import QApplication, QWidget
-from qfluentwidgets import isDarkTheme
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette, QPixmap
+from PySide6.QtWidgets import QApplication, QDialog, QWidget
+from qfluentwidgets import Dialog, isDarkTheme
 
 _APP_ICON_CACHE: Optional[QIcon] = None
 _BUNDLED_KHMER_FONTS: List[str] = []
+
+
+class FluentMessageDialog(Dialog):
+    """Native FramelessDialog-based Fluent modal message box (avoids MaskDialogBase translucent/click issues on Windows)."""
+
+    def __init__(
+        self,
+        title: str,
+        content: str,
+        parent: Optional[QWidget] = None,
+        ok_text: str = "OK",
+        cancel_text: Optional[str] = None,
+    ) -> None:
+        super().__init__(title, content, parent)
+        self.setTitleBarVisible(False)
+        self.setWindowTitle(title)
+        self.contentLabel.setWordWrap(True)
+        self.yesButton.setText(ok_text)
+        if cancel_text is None:
+            self.hideCancelButton()
+        else:
+            self.cancelButton.setText(cancel_text)
+
+        # Clean compact width without stretching to parent's full 1500px width
+        self.setMinimumSize(380, 150)
+        self.setMaximumSize(540, 620)
+        self.contentLabel.setMaximumWidth(480)
+        self.titleLabel.setMaximumWidth(480)
+        self.adjustSize()
+        w = max(380, min(520, self.sizeHint().width() + 24))
+        h = max(160, min(600, self.sizeHint().height() + 12))
+        self.setFixedSize(w, h)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.yesButton.setDefault(True)
+        self.yesButton.setAutoDefault(True)
+
+        if parent is not None and parent.isVisible():
+            center = parent.frameGeometry().center()
+            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.accept()
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+
+def apply_fluent_dialog_surface(dialog: QDialog) -> None:
+    """Match standalone QDialog surface to the active Fluent Dark/Light theme."""
+    pal = dialog.palette()
+    bg = QColor("#202020") if isDarkTheme() else QColor("#F3F3F3")
+    fg = QColor("#F8FAFC") if isDarkTheme() else QColor("#1E293B")
+    pal.setColor(QPalette.ColorRole.Window, bg)
+    pal.setColor(QPalette.ColorRole.WindowText, fg)
+    dialog.setPalette(pal)
+    dialog.setAutoFillBackground(True)
+    apply_dark_titlebar(dialog)
 
 
 def get_fonts_dir() -> Path:

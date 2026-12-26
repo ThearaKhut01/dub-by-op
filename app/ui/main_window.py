@@ -38,8 +38,6 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     LineEdit,
-    MessageBox,
-    MessageBoxBase,
     NavigationItemPosition,
     PlainTextEdit,
     PrimaryPushButton,
@@ -98,7 +96,9 @@ from app.ui.model_manager_dialog import (
 from app.ui.preview_widget import VideoPreviewCanvas
 from app.ui.providers_dialog import ProvidersDialog, WebGeminiAssistDialog
 from app.ui.window_chrome import (
+    FluentMessageDialog,
     apply_dark_titlebar,
+    apply_fluent_dialog_surface,
     get_available_caption_fonts,
     load_app_icon,
     load_brand_pixmap,
@@ -127,20 +127,36 @@ class _StudioWorker(QThread):
             self.failed.emit(friendly, details)
 
 
-class _PresetNameDialog(MessageBoxBase):
+class _PresetNameDialog(QDialog):
     """Fluent modal input dialog for saving a studio preset."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self.setWindowTitle("Save Preset — Dub by OP")
+        self.setFixedSize(400, 168)
+        apply_fluent_dialog_surface(self)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18)
+        lay.setSpacing(12)
+
         self.titleLabel = SubtitleLabel("Save Design / Brand / Voice Preset", self)
         self.nameEdit = LineEdit(self)
         self.nameEdit.setPlaceholderText("Enter preset name...")
         self.nameEdit.setClearButtonEnabled(True)
-        self.viewLayout.addWidget(self.titleLabel)
-        self.viewLayout.addWidget(self.nameEdit)
-        self.yesButton.setText("Save Preset")
-        self.cancelButton.setText("Cancel")
-        self.widget.setMinimumWidth(360)
+        lay.addWidget(self.titleLabel)
+        lay.addWidget(self.nameEdit)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.cancelButton = PushButton("Cancel", self)
+        self.yesButton = PrimaryPushButton("Save Preset", self)
+        self.cancelButton.clicked.connect(self.reject)
+        self.yesButton.clicked.connect(self.accept)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.cancelButton)
+        btn_row.addWidget(self.yesButton)
+        lay.addLayout(btn_row)
 
 
 class MainWindow(FluentWindow):
@@ -1274,13 +1290,13 @@ class MainWindow(FluentWindow):
                 return
             proj = projects_ref[row]
             pid = proj["id"]
-            box = MessageBox(
+            box = FluentMessageDialog(
                 "Remove History",
                 f"Delete saved project '{proj['name']}' and its temporary workspace files?",
                 dlg,
+                ok_text="Delete",
+                cancel_text="Cancel",
             )
-            box.yesButton.setText("Delete")
-            box.cancelButton.setText("Cancel")
             if not box.exec():
                 return
             if self.project.id == pid:
@@ -1295,13 +1311,13 @@ class MainWindow(FluentWindow):
         def _clear_all() -> None:
             if not projects_ref:
                 return
-            box = MessageBox(
+            box = FluentMessageDialog(
                 "Clear All History",
                 f"Remove ALL {len(projects_ref)} saved project(s) from SQLite3 history and delete their temporary workspaces?",
                 dlg,
+                ok_text="Clear All",
+                cancel_text="Cancel",
             )
-            box.yesButton.setText("Clear All")
-            box.cancelButton.setText("Cancel")
             if not box.exec():
                 return
             self._reset_empty_workspace()
@@ -1441,9 +1457,7 @@ class MainWindow(FluentWindow):
             tail = technical_details.strip().splitlines()[-1] if technical_details.strip() else ""
             if tail and tail not in message:
                 body = f"{message}\n\nDetails: {tail}"
-        box = MessageBox(f"{APP_NAME} — {title}", body, self)
-        box.cancelButton.hide()
-        box.yesButton.setText("OK")
+        box = FluentMessageDialog(f"{APP_NAME} — {title}", body, self, ok_text="OK")
         box.exec()
 
     def _is_model_usable(self, model_id: str) -> tuple[bool, str]:
@@ -1519,14 +1533,14 @@ class MainWindow(FluentWindow):
             missing_pkgs = missing_optional_packages(spec)
             if missing_pkgs:
                 req_txt = " + ".join(missing_pkgs)
-                box = MessageBox(
+                box = FluentMessageDialog(
                     f"{APP_NAME} — Optional Runtime Missing",
                     f"{model_label} requires optional package(s) ({req_txt}) which are not installed in this build.\n\n"
                     f"Open Model Manager and click 'Set Active' on the ★ Recommended ONNX model for {feature_name}.",
                     self,
+                    ok_text="Open Models",
+                    cancel_text="Cancel",
                 )
-                box.yesButton.setText("Open Models")
-                box.cancelButton.setText("Cancel")
                 if box.exec():
                     self._open_model_manager(initial_step=step_num)
                     # Re-check the currently active model for that category in case user switched to ONNX
@@ -1549,14 +1563,14 @@ class MainWindow(FluentWindow):
 
         # Case 4: Model not installed yet -> guide user to install in Model Manager
         size_hint = f" (~{spec.size_mb} MB)" if spec else ""
-        box = MessageBox(
+        box = FluentMessageDialog(
             f"{APP_NAME} — Model Not Installed",
             f"{model_label}{size_hint} is required for {feature_name} and is not installed yet.\n\n"
             "Click 'Install Now' to open Model Manager and download it automatically (downloads continue in the background and resume if paused).",
             self,
+            ok_text="Install Now",
+            cancel_text="Cancel",
         )
-        box.yesButton.setText("Install Now")
-        box.cancelButton.setText("Cancel")
         if box.exec():
             self._open_model_manager(initial_step=step_num, auto_download_model_id=model_id)
             usable, _ = self._is_model_usable(model_id)
@@ -1593,9 +1607,13 @@ class MainWindow(FluentWindow):
                     "No account slot is logged into the Local Web API Server yet.\n\n"
                     "Open Providers → Web Accounts (15) to log into at least one slot (gemini_acc_0..gemini_acc_14)."
                 )
-            box = MessageBox(f"{APP_NAME} — Account Setup Required", msg, self)
-            box.yesButton.setText("Open Web Accounts")
-            box.cancelButton.setText("Cancel")
+            box = FluentMessageDialog(
+                f"{APP_NAME} — Account Setup Required",
+                msg,
+                self,
+                ok_text="Open Web Accounts",
+                cancel_text="Cancel",
+            )
             if box.exec():
                 self._open_providers_dialog(initial_page=1)
                 ok_now, _ = self._is_provider_configured()
@@ -1608,15 +1626,15 @@ class MainWindow(FluentWindow):
         if self.key_pool.store.get_keys(prov):
             return True
 
-        box = MessageBox(
+        box = FluentMessageDialog(
             f"{APP_NAME} — API Key Required",
             f"No API key is set up for {prov.upper()}.\n\n"
             "Click 'Set Up Key' to add an API key in Providers (stored securely in Windows Credential Manager), "
             "or switch to Local Web Gemini / Google Translate.",
             self,
+            ok_text="Set Up Key",
+            cancel_text="Cancel",
         )
-        box.yesButton.setText("Set Up Key")
-        box.cancelButton.setText("Cancel")
         if box.exec():
             self._open_providers_dialog(initial_page=0)
             ok_now, _ = self._is_provider_configured()

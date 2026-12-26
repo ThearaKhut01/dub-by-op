@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
-from qfluentwidgets import MessageBox, Theme, setTheme, setThemeColor
+from qfluentwidgets import Theme, setTheme, setThemeColor
 
 from app.core.config import (
     APP_NAME,
@@ -23,7 +23,12 @@ from app.core.local_server_bridge import LocalServerBridge
 from app.core.model_manager import ModelManager
 from app.core.project_store import ProjectStore
 from app.ui.main_window import MainWindow
-from app.ui.window_chrome import load_app_icon, register_bundled_khmer_fonts, set_windows_app_id
+from app.ui.window_chrome import (
+    FluentMessageDialog,
+    load_app_icon,
+    register_bundled_khmer_fonts,
+    set_windows_app_id,
+)
 
 
 def _install_crash_handler(logs_dir: Path) -> None:
@@ -46,9 +51,7 @@ def _install_crash_handler(logs_dir: Path) -> None:
                     f"{str(exc_value) or 'An unexpected error occurred.'}\n\n"
                     f"Diagnostic details were saved to:\n{crash_file}"
                 )
-                box = MessageBox(f"{APP_NAME} — Unexpected Issue", msg, parent)
-                box.cancelButton.hide()
-                box.yesButton.setText("OK")
+                box = FluentMessageDialog(f"{APP_NAME} — Unexpected Issue", msg, parent, ok_text="OK")
                 box.exec()
 
     sys.excepthook = _handle_exception

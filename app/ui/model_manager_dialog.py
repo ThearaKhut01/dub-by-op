@@ -27,7 +27,6 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     ListWidget,
-    MessageBox,
     PrimaryPushButton,
     ProgressBar,
     PushButton,
@@ -41,7 +40,7 @@ from qfluentwidgets import (
 
 from app.core.config import AppSettings, HardwareProfile
 from app.core.model_manager import DownloadProgress, ModelManager, ModelSpec
-from app.ui.window_chrome import apply_dark_titlebar
+from app.ui.window_chrome import FluentMessageDialog, apply_dark_titlebar
 
 
 def _apply_fluent_dialog_surface(dialog: QDialog) -> None:
@@ -513,27 +512,26 @@ class ModelManagerDialog(QDialog):
         missing_pkgs = missing_optional_packages(spec)
         if missing_pkgs:
             req_txt = ", ".join(missing_pkgs)
-            box = MessageBox(
+            box = FluentMessageDialog(
                 "Optional Runtime Not Installed",
                 f"{spec.name} requires optional package(s): {req_txt}, which are not installed in this ONNX-First Lite build.\n\n"
                 "Recommended: use the ★ Recommended ONNX model instead.\n\n"
                 "Download the model weights anyway?",
                 self,
+                ok_text="Download Anyway",
+                cancel_text="Cancel",
             )
-            box.yesButton.setText("Download Anyway")
-            box.cancelButton.setText("Cancel")
             if not box.exec():
                 return
 
         ok_space, free_mb = self.manager.check_disk_space(spec.size_mb)
         if not ok_space:
-            box = MessageBox(
+            box = FluentMessageDialog(
                 "Low Disk Space",
                 f"{spec.name} requires ~{spec.size_mb} MB (+256 MB buffer), but only {free_mb} MB is free.",
                 self,
+                ok_text="OK",
             )
-            box.cancelButton.hide()
-            box.yesButton.setText("OK")
             box.exec()
             return
 
@@ -606,14 +604,13 @@ class ModelManagerDialog(QDialog):
             missing_pkgs = missing_optional_packages(spec)
             if missing_pkgs:
                 req_txt = " + ".join(missing_pkgs)
-                box = MessageBox(
+                box = FluentMessageDialog(
                     "Optional Package Required",
                     f"{spec.name} cannot be activated because optional package(s) ({req_txt}) are not installed in this Lite build.\n\n"
                     "Please click 'Set Active' on the ★ Recommended ONNX model instead, or run the Full PyTorch build.",
                     self,
+                    ok_text="OK",
                 )
-                box.cancelButton.hide()
-                box.yesButton.setText("OK")
                 box.exec()
                 return
         self.manager.select_active_model(model_id)

@@ -29,7 +29,6 @@ from qfluentwidgets import (
     InfoBarPosition,
     LineEdit,
     ListWidget,
-    MessageBox,
     PasswordLineEdit,
     PrimaryPushButton,
     PushButton,
@@ -53,7 +52,7 @@ from app.engines.translator import (
     build_web_gemini_prompt,
     parse_web_gemini_reply,
 )
-from app.ui.window_chrome import apply_dark_titlebar
+from app.ui.window_chrome import FluentMessageDialog, apply_dark_titlebar
 
 WEB_GEMINI_URL = "https://gemini.google.com/app"
 
@@ -449,9 +448,7 @@ class ProvidersDialog(QDialog):
             )
         else:
             self.lbl_slot_hint.setText(message)
-            box = MessageBox(f"Slot Login Rejected — {slot_id}", message, self)
-            box.cancelButton.hide()
-            box.yesButton.setText("OK")
+            box = FluentMessageDialog(f"Slot Login Rejected — {slot_id}", message, self, ok_text="OK")
             box.exec()
 
     def _remove_slot(self, slot_id: str) -> None:
@@ -688,7 +685,5 @@ class WebGeminiAssistDialog(QDialog):
             self.applied_warnings = warnings
             self.accept()
         except Exception as exc:
-            box = MessageBox("Could Not Parse Reply", str(exc), self)
-            box.cancelButton.hide()
-            box.yesButton.setText("OK")
+            box = FluentMessageDialog("Could Not Parse Reply", str(exc), self, ok_text="OK")
             box.exec()
