@@ -126,6 +126,7 @@ class MainWindow(QMainWindow):
             base_speed=settings.tts_base_speed,
             max_speed=settings.tts_max_speed,
             custom_ffmpeg=settings.ffmpeg_custom_path,
+            project_store=project_store,
         )
         self.exporter = VideoExporter(
             preferred_encoder=settings.preferred_encoder,
@@ -155,6 +156,7 @@ class MainWindow(QMainWindow):
         apply_dark_titlebar(self)
         self._refresh_preset_dropdowns()
         self._refresh_readiness_badges()
+        self._restore_last_project_from_sqlite()
         self._log(
             f"Studio ready | Device: {self.hardware.preferred_device.upper()} "
             f"({self.hardware.gpu_name or f'{self.hardware.cpu_count} CPU threads'}) | Root: {self.paths.root}"
@@ -294,10 +296,19 @@ class MainWindow(QMainWindow):
         self.btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_save.clicked.connect(self._save_project_explicit)
 
+        self.btn_open_proj = QPushButton("History")
+        self.btn_open_proj.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_proj.setToolTip("Open a previously saved project from SQLite3")
+        self.btn_open_proj.clicked.connect(self._open_saved_project_picker)
+
         proj_row.addWidget(self.btn_import, 2)
         proj_row.addWidget(self.btn_new_import, 2)
         proj_row.addWidget(self.btn_save, 1)
         lay.addLayout(proj_row)
+
+        proj_row2 = QHBoxLayout()
+        proj_row2.addWidget(self.btn_open_proj)
+        lay.addLayout(proj_row2)
 
         self.lbl_video_name = QLabel("No video loaded")
         self.lbl_video_name.setWordWrap(True)
@@ -936,10 +947,76 @@ class MainWindow(QMainWindow):
     def _auto_save_project(self) -> None:
         if self.project.source_video:
             self.project_store.save_project(self.project)
+            if self.settings.last_project_id != self.project.id:
+                self.settings.last_project_id = self.project.id
+                self.settings.save(self.paths.settings_file)
 
     def _save_project_explicit(self) -> None:
         self.project_store.save_project(self.project)
-        self._log(f"Project saved: {self.project.name} ({self.project.id})")
+        self.settings.last_project_id = self.project.id
+        self.settings.save(self.paths.settings_file)
+        self._log(f"Project saved to SQLite3: {self.project.name} ({self.project.id})")
+
+    def _apply_loaded_project(self, loaded: ProjectState) -> None:
+        self.project = loaded
+        if loaded.source_video and Path(loaded.source_video).exists():
+            self.lbl_video_name.setText(
+                f"{Path(loaded.source_video).name} ({loaded.width}×{loaded.height}, {loaded.duration:.1f}s)"
+            )
+            self.preview_original.load_video(loaded.source_video, loaded.width, loaded.height, loaded.duration)
+            self.preview_original.apply_design(loaded.design)
+        else:
+            self.lbl_video_name.setText(loaded.name or "No video loaded")
+            self.preview_original.clear_video()
+
+        if loaded.dubbed_video and Path(loaded.dubbed_video).exists():
+            try:
+                out_info = probe_media(loaded.dubbed_video, custom_ffmpeg=self.settings.ffmpeg_custom_path)
+                self.preview_design.load_video(loaded.dubbed_video, out_info.width, out_info.height, out_info.duration)
+            except Exception:
+                self.preview_design.clear_video()
+        else:
+            self.preview_design.clear_video()
+
+        self.dubbing_table.set_voices(loaded.male_voice, loaded.female_voice)
+        self.dubbing_table.set_segments(loaded.segments)
+        if loaded.segments:
+            first = loaded.segments[0]
+            self.preview_original.set_sample_caption(first.translated_text or first.source_text)
+
+    def _restore_last_project_from_sqlite(self) -> None:
+        try:
+            loaded = None
+            if self.settings.last_project_id:
+                loaded = self.project_store.load_project(self.settings.last_project_id)
+            if loaded is None:
+                loaded = self.project_store.load_latest_project()
+            if loaded is not None and loaded.source_video and Path(loaded.source_video).exists():
+                self._apply_loaded_project(loaded)
+                ready = sum(1 for s in loaded.segments if s.tts_status == "ok")
+                self._log(
+                    f"Restored last SQLite3 project: {loaded.name} "
+                    f"({len(loaded.segments)} lines, {ready} TTS clips saved)"
+                )
+        except Exception as exc:
+            logger.debug("Could not restore last SQLite project: %s", exc)
+
+    def _open_saved_project_picker(self) -> None:
+        projects = self.project_store.list_projects()
+        if not projects:
+            self._show_friendly_error("No Saved Projects", "No previous projects are saved in SQLite3 yet.")
+            return
+        labels = [f"{p['name']}  ({p['updated_at']})  [{p['id']}]" for p in projects]
+        choice, ok = QInputDialog.getItem(self, "Open Project (SQLite3)", "Select saved project:", labels, 0, False)
+        if not ok or not choice:
+            return
+        idx = labels.index(choice)
+        loaded = self.project_store.load_project(projects[idx]["id"])
+        if loaded is not None:
+            self._apply_loaded_project(loaded)
+            self.settings.last_project_id = loaded.id
+            self.settings.save(self.paths.settings_file)
+            self._log(f"Loaded project from SQLite3: {loaded.name} ({len(loaded.segments)} segments)")
 
     def _refresh_preset_dropdowns(self) -> None:
         names = self.project_store.list_presets()
@@ -1035,6 +1112,10 @@ class MainWindow(QMainWindow):
     def _on_worker_failed(self, friendly_msg: str, technical_details: str) -> None:
         self._set_busy(False)
         self._set_status("▲ Action required", "warn")
+        # Preserve and display any partial progress (e.g. 80% completed Edge TTS clips)
+        if self.project.segments:
+            self.dubbing_table.set_segments(self.project.segments)
+            self._auto_save_project()
         self._log(f"ERROR: {friendly_msg}")
         self._show_friendly_error("Unable to Complete Action", friendly_msg, technical_details)
 
@@ -1312,6 +1393,7 @@ class MainWindow(QMainWindow):
                 female_voice=female_v,
                 target_language=target,
                 progress_cb=cb,
+                on_checkpoint=lambda: self.project_store.save_project(self.project),
             )
 
         def _done(res):
@@ -1369,8 +1451,34 @@ class MainWindow(QMainWindow):
             vocals_path = self.project.vocals_wav
             bgm_path = self.project.bgm_wav
 
+            # If we already have translated segments (e.g. resuming after partial Edge TTS), skip straight to finishing TTS!
+            already_translated = (
+                bool(self.project.segments)
+                and all((s.translated_text or "").strip() for s in self.project.segments)
+            )
+            if already_translated:
+                segs = self.project.segments
+                self._apply_voice_mode_to_segments(segs)
+                cb(50, f"Auto Dub Resume: keeping {len(segs)} translated lines, finishing Edge TTS...")
+                run_dir, rate = self.tts_engine.synthesize_segments(
+                    segs,
+                    project_dub_root=ws / "dub",
+                    male_voice=male_v,
+                    female_voice=female_v,
+                    target_language=target_lang,
+                    progress_cb=lambda p, m: cb(p, f"[4/4] {m}"),
+                    on_checkpoint=lambda: self.project_store.save_project(self.project),
+                )
+                return {
+                    "vocals_wav": vocals_path,
+                    "bgm_wav": bgm_path,
+                    "segments": segs,
+                    "run_dir": run_dir,
+                    "rate": rate,
+                }
+
             # Step 1: Vocal Separation (0% -> 22%)
-            if do_sep:
+            if do_sep and not (vocals_path and Path(vocals_path).exists()):
                 cb(2, "Auto Dub [1/4]: Separating Vocals & BGM...")
                 sep_res = self.separator.separate(
                     Path(self.project.extracted_audio),
@@ -1381,6 +1489,8 @@ class MainWindow(QMainWindow):
                 )
                 vocals_path = str(sep_res.vocals_wav)
                 bgm_path = str(sep_res.bgm_wav)
+                self.project.vocals_wav = vocals_path
+                self.project.bgm_wav = bgm_path
 
             speech_audio = vocals_path or self.project.extracted_audio
 
@@ -1424,6 +1534,9 @@ class MainWindow(QMainWindow):
                     progress_cb=lambda p, m: cb(44 + int(p * 0.08), f"[2/4] {m}"),
                 )
 
+            # Checkpoint segments so Steps 1-3 & partial TTS progress are preserved even if a later step pauses
+            self.project.segments = segs
+
             # Step 3: Translate Track (52% -> 74%)
             cb(54, f"Auto Dub [3/4]: Translating {len(segs)} lines ({prov})...")
             self.translator.translate_segments(
@@ -1445,6 +1558,7 @@ class MainWindow(QMainWindow):
                 female_voice=female_v,
                 target_language=target_lang,
                 progress_cb=lambda p, m: cb(75 + int(p * 0.24), f"[4/4] {m}"),
+                on_checkpoint=lambda: self.project_store.save_project(self.project),
             )
             return {
                 "vocals_wav": vocals_path,

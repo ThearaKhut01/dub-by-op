@@ -158,3 +158,103 @@ def test_batch_mismatch_deletes_batch_and_falls_back_with_same_lock(tmp_path):
     assert len(seen_locks) == 4  # 1 batch attempt + 3 sequential 1-by-1 fallbacks
     assert all(g == "female" and v == VoiceCatalog.KM_FEMALE.value for _, g, v in seen_locks)
     assert all(s.tts_status == "ok" and s.audio_path.endswith("_female.mp3") for s in segs)
+
+
+def test_tts_resume_keeps_completed_clips_and_finishes_remaining(tmp_path):
+    """If Edge TTS fails partway (e.g. 75% done), keep completed clips and resume only remaining lines on re-click."""
+    import asyncio
+    import subprocess
+    from app.core.media_utils import CREATE_NO_WINDOW, find_ffmpeg
+    from app.engines.edge_tts_engine import EdgeTTSEngine
+
+    tone_mp3 = tmp_path / "tone.mp3"
+    subprocess.run(
+        [
+            find_ffmpeg(), "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+            "-c:a", "libmp3lame", str(tone_mp3),
+        ],
+        check=True,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    tone_bytes = tone_mp3.read_bytes()
+    fail_seg4 = True
+    synthesized_ids = []
+
+    class _PartialFailClient:
+        async def synthesize_bytes(self, text: str, lock: StrictVoiceLock, retries: int = 3) -> bytes:
+            synthesized_ids.append(lock.segment_id)
+            if fail_seg4 and lock.segment_id == "m4":
+                raise RuntimeError("Simulated temporary network drop on line 4")
+            return tone_bytes
+
+    # Alternate genders so each line synthesizes cleanly 1-by-1
+    segs = [
+        DubSegment(id="m1", index=0, start=0.0, end=1.0, gender="male", translated_text="បន្ទាត់១"),
+        DubSegment(id="f2", index=1, start=1.1, end=2.1, gender="female", translated_text="បន្ទាត់២"),
+        DubSegment(id="m3", index=2, start=2.2, end=3.2, gender="male", translated_text="បន្ទាត់៣"),
+        DubSegment(id="m4", index=3, start=3.3, end=4.3, gender="female", translated_text="បន្ទាត់៤"),
+    ]
+    engine = EdgeTTSEngine(cache_dir=tmp_path / "cache", client=_PartialFailClient())
+
+    # Run 1: 3/4 succeed (75% < 95%) -> pauses with friendly error, keeps 3 completed clips!
+    with pytest.raises(RuntimeError, match="paused at 3/4"):
+        asyncio.run(engine.synthesize_segments_async(segs, tmp_path / "dub"))
+
+    assert sum(1 for s in segs if s.tts_status == "ok") == 3
+    assert segs[3].tts_status == "error"
+    kept_paths = [s.audio_path for s in segs[:3]]
+
+    # Run 2: network recovered -> clicking Dub again ONLY synthesizes m4 and keeps m1..m3 untouched!
+    fail_seg4 = False
+    synthesized_ids.clear()
+    _, rate = asyncio.run(engine.synthesize_segments_async(segs, tmp_path / "dub"))
+
+    assert rate == 1.0
+    assert synthesized_ids == ["m4"]
+    assert [s.audio_path for s in segs[:3]] == kept_paths
+    assert all(s.tts_status == "ok" for s in segs)
+
+
+def test_sqlite3_tts_clip_recovery_across_restart(tmp_path):
+    """Completed TTS clips are persisted to SQLite3 tts_clips immediately and recovered even on fresh DubSegment objects."""
+    import asyncio
+    import subprocess
+    from app.core.config import StoragePaths
+    from app.core.media_utils import CREATE_NO_WINDOW, find_ffmpeg
+    from app.core.project_store import ProjectStore
+    from app.engines.edge_tts_engine import EdgeTTSEngine
+
+    paths = StoragePaths.resolve(tmp_path / "appdata")
+    store = ProjectStore(paths)
+
+    tone_mp3 = tmp_path / "tone.mp3"
+    subprocess.run(
+        [
+            find_ffmpeg(), "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+            "-c:a", "libmp3lame", str(tone_mp3),
+        ],
+        check=True,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    tone_bytes = tone_mp3.read_bytes()
+    calls = []
+
+    class _CountingClient:
+        async def synthesize_bytes(self, text: str, lock: StrictVoiceLock, retries: int = 3) -> bytes:
+            calls.append(lock.segment_id)
+            return tone_bytes
+
+    engine = EdgeTTSEngine(cache_dir=paths.cache_tts, client=_CountingClient(), project_store=store)
+    segs_run1 = [DubSegment(id="s1", index=0, start=0.0, end=1.0, gender="male", translated_text="សួស្តីសាកល្បង")]
+    asyncio.run(engine.synthesize_segments_async(segs_run1, tmp_path / "dub"))
+    assert calls == ["s1"]
+
+    # Simulate app restart with fresh pending DubSegment (no audio_path yet) -> recovered straight from SQLite3!
+    calls.clear()
+    segs_after_restart = [DubSegment(id="s1_new", index=0, start=0.0, end=1.0, gender="male", translated_text="សួស្តីសាកល្បង")]
+    asyncio.run(engine.synthesize_segments_async(segs_after_restart, tmp_path / "dub"))
+    assert calls == []
+    assert segs_after_restart[0].tts_status == "ok"
+    assert segs_after_restart[0].audio_path == segs_run1[0].audio_path

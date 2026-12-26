@@ -338,6 +338,7 @@ class DubSegment:
     audio_path: str = ""
     audio_duration: float = 0.0
     tts_status: str = "pending"  # pending | ok | error
+    tts_hash: str = ""
     leak_warning: str = ""
     error_message: str = ""
 

@@ -24,12 +24,13 @@ class ProjectStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS projects (
@@ -50,6 +51,19 @@ class ProjectStore:
                     male_voice TEXT NOT NULL,
                     female_voice TEXT NOT NULL,
                     target_language TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tts_clips (
+                    tts_hash TEXT PRIMARY KEY,
+                    voice_id TEXT NOT NULL,
+                    gender TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    audio_path TEXT NOT NULL,
+                    duration REAL NOT NULL,
                     updated_at TEXT NOT NULL
                 )
                 """
@@ -91,6 +105,53 @@ class ProjectStore:
         if row is None:
             return None
         return ProjectState.from_dict(json.loads(row["state_json"]))
+
+    def load_latest_project(self) -> Optional[ProjectState]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT state_json FROM projects ORDER BY updated_at DESC LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return ProjectState.from_dict(json.loads(row["state_json"]))
+
+    def save_tts_clip(
+        self,
+        tts_hash: str,
+        voice_id: str,
+        gender: str,
+        text: str,
+        audio_path: str,
+        duration: float,
+    ) -> None:
+        """Persist each completed TTS clip immediately to SQLite3 so partial runs survive crashes/restarts."""
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tts_clips (tts_hash, voice_id, gender, text, audio_path, duration, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tts_hash) DO UPDATE SET
+                    audio_path = excluded.audio_path,
+                    duration = excluded.duration,
+                    updated_at = excluded.updated_at
+                """,
+                (tts_hash, voice_id, gender, text, audio_path, float(duration), now),
+            )
+            conn.commit()
+
+    def lookup_tts_clip(self, tts_hash: str) -> Optional[Dict[str, object]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT tts_hash, voice_id, gender, text, audio_path, duration FROM tts_clips WHERE tts_hash = ?",
+                (tts_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        p = Path(row["audio_path"])
+        if not p.exists() or p.stat().st_size <= 100:
+            return None
+        return dict(row)
 
     def list_projects(self) -> List[Dict[str, str]]:
         with self._connect() as conn:

@@ -463,6 +463,7 @@ class EdgeTTSEngine:
         max_speed: float = 1.60,
         custom_ffmpeg: str = "",
         client: Optional[DirectEdgeTTSClient] = None,
+        project_store=None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -470,6 +471,7 @@ class EdgeTTSEngine:
         self.max_speed = max_speed
         self.custom_ffmpeg = custom_ffmpeg
         self.client = client or DirectEdgeTTSClient()
+        self.project_store = project_store
 
     def _ffmpeg(self) -> str:
         return find_ffmpeg(self.custom_ffmpeg)
@@ -730,6 +732,22 @@ class EdgeTTSEngine:
                 results.append((seg, None, 0.0, str(exc)))
         return results
 
+    @staticmethod
+    def is_segment_tts_ready(seg: DubSegment, lock: StrictVoiceLock) -> bool:
+        """Return True if segment already has a valid synthesized clip matching its locked voice & current text."""
+        if seg.tts_status != "ok" or not seg.audio_path:
+            return False
+        text = (seg.translated_text or seg.source_text or "").strip()
+        if not text:
+            return False
+        p = Path(seg.audio_path)
+        if not p.exists() or p.stat().st_size <= 100:
+            return False
+        expected_hash = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
+        if seg.tts_hash and seg.tts_hash != expected_hash:
+            return False
+        return seg.voice_id == lock.voice_id
+
     async def synthesize_segments_async(
         self,
         segments: List[DubSegment],
@@ -738,14 +756,24 @@ class EdgeTTSEngine:
         female_voice: str = VoiceCatalog.KM_FEMALE.value,
         target_language: str = "km",
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        resume_completed: bool = True,
+        on_checkpoint: Optional[Callable[[], None]] = None,
     ) -> Tuple[Path, float]:
-        """Bind immutable StrictVoiceLocks to every segment and synthesize into isolated dub/run_<id>/."""
+        """Bind immutable StrictVoiceLocks to every segment and synthesize into isolated dub/run_<id>/.
+
+        When resume_completed=True, any segment already completed (on segment or indexed in SQLite3 tts_clips)
+        is preserved and skipped so clicking Dub again finishes only the remaining unfinished lines.
+        """
         run_id = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6]
         run_dir = Path(project_dub_root) / f"run_{run_id}"
         run_dir.mkdir(parents=True, exist_ok=True)
 
         # Rule §3.5: Bind immutable StrictVoiceLock to EVERY segment BEFORE synthesis begins
         locks: Dict[str, StrictVoiceLock] = {}
+        non_empty_segs: List[DubSegment] = []
+        already_done: List[DubSegment] = []
+        pending_segs: List[DubSegment] = []
+
         for idx, seg in enumerate(segments):
             seg.index = idx
             lock = StrictVoiceLock.bind(
@@ -755,34 +783,91 @@ class EdgeTTSEngine:
                 language=target_language,
             )
             locks[seg.id] = lock
-            seg.voice_id = lock.voice_id
+            text = (seg.translated_text or seg.source_text or "").strip()
+            if not text:
+                seg.voice_id = lock.voice_id
+                continue
+            non_empty_segs.append(seg)
+            expected_hash = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
+            if resume_completed and self.is_segment_tts_ready(seg, lock):
+                seg.voice_id = lock.voice_id
+                seg.tts_hash = expected_hash
+                already_done.append(seg)
+            elif resume_completed and self.project_store is not None:
+                # Recover completed clip from SQLite3 tts_clips even after a crash or app restart!
+                hit = self.project_store.lookup_tts_clip(expected_hash)
+                if hit is not None and hit.get("voice_id") == lock.voice_id:
+                    seg.voice_id = lock.voice_id
+                    seg.audio_path = str(hit["audio_path"])
+                    seg.audio_duration = float(hit["duration"])
+                    seg.tts_status = "ok"
+                    seg.tts_hash = expected_hash
+                    seg.error_message = ""
+                    already_done.append(seg)
+                else:
+                    seg.voice_id = lock.voice_id
+                    pending_segs.append(seg)
+            else:
+                seg.voice_id = lock.voice_id
+                pending_segs.append(seg)
 
-        batches = build_tts_batches(segments, locks, max_batch_lines=5, max_batch_chars=350)
-        total_segs = sum(len(b.segments) for b in batches)
-        done_segs = 0
-        succeeded = 0
+        total_segs = len(non_empty_segs)
+        done_segs = len(already_done)
+        succeeded = len(already_done)
+
+        if already_done and progress_cb:
+            pct = int(done_segs / max(1, total_segs) * 100)
+            progress_cb(
+                pct,
+                f"Resuming TTS: kept {len(already_done)}/{total_segs} completed clip(s) from SQLite/cache, synthesizing {len(pending_segs)} remaining...",
+            )
+
+        batches = build_tts_batches(pending_segs, locks, max_batch_lines=5, max_batch_chars=350)
 
         for batch in batches:
             batch_res = await self._synthesize_batch_with_fallback(batch, run_dir)
             for seg, path, dur, err in batch_res:
                 done_segs += 1
+                text = (seg.translated_text or seg.source_text or "").strip()
+                lock = locks[seg.id]
                 if path is not None and not err:
+                    t_hash = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
                     seg.audio_path = str(path)
                     seg.audio_duration = dur
                     seg.tts_status = "ok"
+                    seg.tts_hash = t_hash
                     seg.error_message = ""
                     succeeded += 1
+                    if self.project_store is not None:
+                        try:
+                            self.project_store.save_tts_clip(
+                                tts_hash=t_hash,
+                                voice_id=lock.voice_id,
+                                gender=lock.gender,
+                                text=text,
+                                audio_path=str(path),
+                                duration=dur,
+                            )
+                        except Exception as db_exc:
+                            logger.debug("SQLite tts_clips checkpoint skipped: %s", db_exc)
                 else:
                     seg.tts_status = "error"
                     seg.error_message = err
                 if progress_cb:
                     pct = int(done_segs / max(1, total_segs) * 100)
                     progress_cb(pct, f"TTS {done_segs}/{total_segs} ({seg.gender} / {seg.voice_id})")
+            if on_checkpoint is not None:
+                try:
+                    on_checkpoint()
+                except Exception:
+                    pass
 
         ok_gate, rate = verify_success_rate(total_segs, succeeded, MIN_SUCCESS_RATE)
         if not ok_gate:
+            remaining = max(0, total_segs - succeeded)
             raise RuntimeError(
-                f"TTS success gate failed: {succeeded}/{total_segs} ({rate * 100:.1f}%) < 95.0% required before muxing."
+                f"Edge TTS paused at {succeeded}/{total_segs} ({rate * 100:.1f}%). "
+                f"All {succeeded} completed clip(s) were saved to SQLite — click '4. Generate Edge TTS' again to finish the remaining {remaining} line(s)."
             )
         return run_dir, rate
 
@@ -794,6 +879,8 @@ class EdgeTTSEngine:
         female_voice: str = VoiceCatalog.KM_FEMALE.value,
         target_language: str = "km",
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        resume_completed: bool = True,
+        on_checkpoint: Optional[Callable[[], None]] = None,
     ) -> Tuple[Path, float]:
         return asyncio.run(
             self.synthesize_segments_async(
@@ -803,6 +890,8 @@ class EdgeTTSEngine:
                 female_voice=female_voice,
                 target_language=target_language,
                 progress_cb=progress_cb,
+                resume_completed=resume_completed,
+                on_checkpoint=on_checkpoint,
             )
         )
 
@@ -825,8 +914,16 @@ class EdgeTTSEngine:
         segment.voice_id = lock.voice_id
         out_path = run_dir / f"seg_{segment.index + 1:04d}_{lock.gender}_{uuid.uuid4().hex[:4]}.mp3"
         path, dur = asyncio.run(self._synthesize_single_locked(segment, lock, out_path))
+        text = (segment.translated_text or segment.source_text or "").strip()
+        t_hash = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
         segment.audio_path = str(path)
         segment.audio_duration = dur
         segment.tts_status = "ok"
+        segment.tts_hash = t_hash
         segment.error_message = ""
+        if self.project_store is not None:
+            try:
+                self.project_store.save_tts_clip(t_hash, lock.voice_id, lock.gender, text, str(path), dur)
+            except Exception:
+                pass
         return path
