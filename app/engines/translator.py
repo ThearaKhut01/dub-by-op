@@ -222,21 +222,111 @@ class TranslationEngine:
 
         return self._call_with_key_failover(provider, _invoke, explicit_keys=explicit_keys)
 
+    def _google_translate_request(self, text: str, target_lang: str) -> str:
+        """Send a single POST request across Google Translate free mirrors with automatic 429 failover & backoff."""
+        tl = urllib.parse.quote(target_lang)
+        endpoints = [
+            (
+                f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t",
+                "gtx",
+            ),
+            (
+                f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={tl}",
+                "dict",
+            ),
+            (
+                f"https://translate.google.com/translate_a/single?client=at&sl=auto&tl={tl}&dt=t",
+                "gtx",
+            ),
+        ]
+        form_data = urllib.parse.urlencode({"q": text}).encode("utf-8")
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+            ),
+            "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+            "Accept": "application/json, text/plain, */*",
+        }
+
+        last_err: Optional[BaseException] = None
+        for attempt in range(3):
+            for url, mode in endpoints:
+                try:
+                    req = urllib.request.Request(url, data=form_data, headers=headers, method="POST")
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        body = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(body)
+                    if mode == "dict":
+                        # clients5 returns [["translated", "src_lang"]] or ["translated"]
+                        if isinstance(data, list) and data:
+                            first = data[0]
+                            if isinstance(first, list) and first:
+                                return str(first[0]).strip()
+                            if isinstance(first, str):
+                                return first.strip()
+                    else:
+                        if isinstance(data, list) and data and isinstance(data[0], list):
+                            return "".join(str(chunk[0]) for chunk in data[0] if chunk and chunk[0]).strip()
+                except urllib.error.HTTPError as exc:
+                    last_err = exc
+                    if exc.code in (429, 500, 502, 503, 504):
+                        logger.warning("Google Translate mirror (%s) returned HTTP %d; trying next mirror.", mode, exc.code)
+                        continue
+                    raise
+                except Exception as exc:
+                    last_err = exc
+                    logger.warning("Google Translate mirror (%s) failed (%s); trying next mirror.", mode, exc)
+                    continue
+
+            # All mirrors failed this round -> polite exponential backoff before next round
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+
+        raise RuntimeError(
+            "Google Translate (Free) is temporarily rate-limited on this network (HTTP 429). "
+            "Wait ~30 seconds and retry, or switch to Gemini / OpenAI in Providers."
+        ) from last_err
+
     def _translate_google_free(self, lines: List[str], target_lang: str) -> List[str]:
-        """Lightweight Google Translate endpoint requiring zero API keys."""
+        """Batched Google Translate (zero API key) with newline chunking and 429 mirror failover."""
+        if not lines:
+            return []
+
+        cleaned_inputs = [re.sub(r"[\r\n]+", " ", (ln or "").strip()) for ln in lines]
+
+        def _translate_chunk(chunk: List[str]) -> List[str]:
+            if not chunk:
+                return []
+            if len(chunk) == 1:
+                if not chunk[0]:
+                    return [""]
+                return [self._google_translate_request(chunk[0], target_lang)]
+
+            joined = "\n".join(chunk)
+            translated_block = self._google_translate_request(joined, target_lang)
+            split_lines = [ln.strip() for ln in translated_block.splitlines()]
+            if len(split_lines) == len(chunk):
+                return split_lines
+
+            # Line count shifted (e.g. a newline dropped/added) -> bisect cleanly
+            mid = len(chunk) // 2
+            time.sleep(0.35)
+            return _translate_chunk(chunk[:mid]) + _translate_chunk(chunk[mid:])
+
         out: List[str] = []
-        for line in lines:
-            q = urllib.parse.quote(line)
-            url = (
-                f"https://translate.googleapis.com/translate_a/single"
-                f"?client=gtx&sl=auto&tl={urllib.parse.quote(target_lang)}&dt=t&q={q}"
-            )
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            translated = "".join(chunk[0] for chunk in (data[0] or []) if chunk and chunk[0])
-            out.append(translated.strip())
-            time.sleep(0.05)
+        buf: List[str] = []
+        buf_chars = 0
+        for line in cleaned_inputs:
+            if buf and (len(buf) >= 12 or buf_chars + len(line) + 1 > 1400):
+                out.extend(_translate_chunk(buf))
+                time.sleep(0.35)
+                buf = []
+                buf_chars = 0
+            buf.append(line)
+            buf_chars += len(line) + 1
+        if buf:
+            out.extend(_translate_chunk(buf))
         return out
 
     def _translate_offline_qwen(
@@ -352,24 +442,27 @@ class TranslationEngine:
                 if target_lang.lower().startswith("km"):
                     clean, leaked = verify_khmer_script_clean(out_text)
                     if not clean:
-                        # Auto-retry single leaked line with strict anti-leak prompt
-                        try:
-                            retry_out = self.translate_batch(
-                                [seg.source_text],
-                                provider=provider,
-                                target_lang=target_lang,
-                                model=model,
-                                custom_base_url=custom_base_url,
-                                offline_gguf_path=offline_gguf_path,
-                                strict_retry=True,
-                                explicit_keys=explicit_keys,
-                            )[0]
-                            seg.translated_text = retry_out
-                            clean2, leaked2 = verify_khmer_script_clean(retry_out)
-                            if not clean2:
-                                seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked2[:8])}"
-                        except Exception:
+                        if (provider or "").strip().lower() == "google_translate":
                             seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked[:8])}"
+                        else:
+                            # Auto-retry single leaked line with strict anti-leak prompt on LLM providers
+                            try:
+                                retry_out = self.translate_batch(
+                                    [seg.source_text],
+                                    provider=provider,
+                                    target_lang=target_lang,
+                                    model=model,
+                                    custom_base_url=custom_base_url,
+                                    offline_gguf_path=offline_gguf_path,
+                                    strict_retry=True,
+                                    explicit_keys=explicit_keys,
+                                )[0]
+                                seg.translated_text = retry_out
+                                clean2, leaked2 = verify_khmer_script_clean(retry_out)
+                                if not clean2:
+                                    seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked2[:8])}"
+                            except Exception:
+                                seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked[:8])}"
 
             if progress_cb:
                 done = min(total, start + len(batch))
