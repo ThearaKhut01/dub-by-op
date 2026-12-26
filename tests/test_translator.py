@@ -70,3 +70,33 @@ def test_multi_key_failover_and_leak_auto_retry():
     assert any(h.last_status == 429 and h.remaining_cooldown() > 0 for h in health_list)
     assert any(h.last_status == 401 and h.remaining_cooldown() > 0 for h in health_list)
     assert any(h.last_status == 200 and h.success_count >= 2 for h in health_list)
+
+
+def test_gemini_503_high_demand_auto_fallback(monkeypatch):
+    monkeypatch.setattr("app.engines.translator.time.sleep", lambda _s: None)
+    store = CredentialKeyStore(service_name="DubByOP_Test_503")
+    store._keyring_available = False
+    pool = KeyPoolManager(store=store)
+
+    tried_models = []
+
+    def fake_post(url: str, payload: dict, headers: dict):
+        if "gemini-3.8-flash" in url:
+            tried_models.append("gemini-3.8-flash")
+            raise ProviderHTTPError(503, "This model is currently experiencing high demand.")
+        if "gemini-2.5-flash" in url:
+            tried_models.append("gemini-2.5-flash")
+            return {"candidates": [{"content": {"parts": [{"text": json.dumps(["សួស្តីកម្ពុជា"])}]}}]}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    engine = TranslationEngine(key_pool=pool, request_fn=fake_post)
+    segs = [DubSegment(id="seg1", index=0, start=0.0, end=2.0, source_text="Hello Cambodia")]
+    out = engine.translate_segments(
+        segs,
+        provider="gemini",
+        target_lang="km",
+        model="gemini-3.8-flash",
+        explicit_keys=["AIzaSy_SINGLE_KEY_9999"],
+    )
+    assert out[0].translated_text == "សួស្តីកម្ពុជា"
+    assert tried_models == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-2.5-flash"]
