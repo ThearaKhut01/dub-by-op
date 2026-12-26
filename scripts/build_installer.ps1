@@ -45,11 +45,16 @@ if ($FullPyTorch) {
     $Excludes = @(
         "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
     )
+    $ExtraFullArgs = @(
+        "--collect-data", "demucs",
+        "--collect-submodules", "demucs"
+    )
 } else {
     $Excludes = @(
         "torch", "torchvision", "torchaudio", "transformers", "demucs", "llama_cpp",
-        "scipy", "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
+        "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
     )
+    $ExtraFullArgs = @()
 }
 $ExcludeArgs = @()
 foreach ($ex in $Excludes) {
@@ -83,7 +88,7 @@ $PyInstallerArgs = @(
     "--hidden-import", "pydantic",
     "--hidden-import", "fastapi",
     "--hidden-import", "httpx"
-) + $ExcludeArgs + $AddBinArgs + @("app\main.py")
+) + $ExtraFullArgs + $ExcludeArgs + $AddBinArgs + @("app\main.py")
 
 Write-Host "Running PyInstaller --onedir..." -ForegroundColor Yellow
 & $PythonExe @PyInstallerArgs
