@@ -208,7 +208,7 @@ class ProvidersDialog(QDialog):
         prov = self._current_provider()
         self.settings.active_translation_provider = prov
         if prov == "gemini":
-            self.settings.gemini_model = self.ed_model.text().strip() or "gemini-2.5-flash"
+            self.settings.gemini_model = self.ed_model.text().strip() or "gemini-3.8-flash"
         elif prov == "openai":
             self.settings.openai_model = self.ed_model.text().strip() or "gpt-4o-mini"
         elif prov == "custom_openai":

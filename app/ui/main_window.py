@@ -370,9 +370,9 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
 
         # Progress bar & status
-        self.lbl_status = QLabel("Idle")
+        self.lbl_status = QLabel("● Ready")
         self.lbl_status.setWordWrap(True)
-        self.lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+        self.lbl_status.setStyleSheet("color: #34D399; font-size: 11px; font-weight: 600; border: none;")
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
@@ -846,7 +846,7 @@ class MainWindow(QMainWindow):
             design=self.project.design,
         )
         self.lbl_video_name.setText("No video loaded")
-        self.lbl_status.setText("Ready for new import")
+        self._set_status("● Ready", "ready")
         self.progress_bar.setValue(0)
         self.preview_original.clear_video()
         self.preview_design.clear_video()
@@ -945,12 +945,25 @@ class MainWindow(QMainWindow):
             self.project_store.delete_preset(name)
             self._refresh_preset_dropdowns()
 
+    def _set_status(self, text: str, state: str = "ready") -> None:
+        colors = {
+            "ready": "#34D399",
+            "busy": "#38BDF8",
+            "done": "#34D399",
+            "warn": "#FBBF24",
+        }
+        col = colors.get(state, "#94A3B8")
+        self.lbl_status.setText(text)
+        self.lbl_status.setStyleSheet(f"color: {col}; font-size: 11px; font-weight: 600; border: none;")
+
     # ------------------------------------------------------------------ Background Task Runner
     def _start_worker(self, fn: Callable, on_success: Callable[[object], None]) -> None:
         if self._active_worker is not None and self._active_worker.isRunning():
             QMessageBox.information(self, "Busy", "Another studio task is currently running.")
             return
         self._set_busy(True)
+        self._set_status("● Processing...", "busy")
+        self.progress_bar.setValue(0)
         worker = _StudioWorker(fn, self)
         worker.progress.connect(self._on_worker_progress)
         worker.succeeded.connect(lambda res: self._on_worker_done(res, on_success))
@@ -972,18 +985,19 @@ class MainWindow(QMainWindow):
 
     def _on_worker_progress(self, pct: int, msg: str) -> None:
         self.progress_bar.setValue(max(0, min(100, pct)))
-        self.lbl_status.setText(msg)
+        self._set_status(f"● {msg}", "busy")
         self._log(msg)
 
     def _on_worker_done(self, result: object, cb: Callable[[object], None]) -> None:
         self._set_busy(False)
         self.progress_bar.setValue(100)
+        self._set_status("✓ Completed", "done")
         cb(result)
         self._auto_save_project()
 
     def _on_worker_failed(self, friendly_msg: str, technical_details: str) -> None:
         self._set_busy(False)
-        self.lbl_status.setText("Action required")
+        self._set_status("▲ Action required", "warn")
         self._log(f"ERROR: {friendly_msg}")
         self._show_friendly_error("Unable to Complete Action", friendly_msg, technical_details)
 

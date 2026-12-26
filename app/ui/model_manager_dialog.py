@@ -160,12 +160,74 @@ class ModelManagerDialog(QDialog):
         lay.addWidget(lbl_h)
         lay.addWidget(lbl_s)
 
-        for spec in self.manager.catalog(step=step_num):
-            lay.addWidget(self._create_model_card(spec))
+        specs = self.manager.catalog(step=step_num)
+        if step_num == 2:
+            sep_specs = [s for s in specs if s.category == "separator"]
+            gen_specs = [s for s in specs if s.category == "gender"]
+
+            lay.addWidget(
+                self._create_section_group(
+                    "Vocal Separation (Vocals / BGM)",
+                    "Choose 1 active vocal separator to isolate clean speech from music & SFX.",
+                    "#38BDF8",
+                    sep_specs,
+                )
+            )
+
+            divider = QFrame()
+            divider.setFrameShape(QFrame.Shape.HLine)
+            divider.setFixedHeight(2)
+            divider.setStyleSheet("background-color: #334155; border: none; margin: 6px 0px;")
+            lay.addWidget(divider)
+
+            lay.addWidget(
+                self._create_section_group(
+                    "Voice Gender Classification (Male / Female)",
+                    "Choose 1 active gender model for automatic Male / Female voice detection.",
+                    "#F472B6",
+                    gen_specs,
+                )
+            )
+        else:
+            for spec in specs:
+                lay.addWidget(self._create_model_card(spec))
 
         lay.addStretch(1)
         scroll.setWidget(container)
         return scroll
+
+    def _create_section_group(
+        self,
+        title: str,
+        subtitle: str,
+        accent_hex: str,
+        specs: list[ModelSpec],
+    ) -> QFrame:
+        group = QFrame()
+        group.setObjectName("modelSectionGroup")
+        group.setStyleSheet(
+            f"QFrame#modelSectionGroup {{ "
+            f"background-color: #0B1324; "
+            f"border: 1px solid #334155; "
+            f"border-left: 3px solid {accent_hex}; "
+            f"border-radius: 10px; "
+            f"}}"
+        )
+        g_lay = QVBoxLayout(group)
+        g_lay.setContentsMargins(12, 10, 12, 12)
+        g_lay.setSpacing(8)
+
+        lbl_t = QLabel(title)
+        lbl_t.setStyleSheet(f"color: {accent_hex}; font-size: 13px; font-weight: 700; border: none; background: transparent;")
+        lbl_sub = QLabel(subtitle)
+        lbl_sub.setStyleSheet("color: #94A3B8; font-size: 11px; border: none; background: transparent;")
+        lbl_sub.setWordWrap(True)
+        g_lay.addWidget(lbl_t)
+        g_lay.addWidget(lbl_sub)
+
+        for spec in specs:
+            g_lay.addWidget(self._create_model_card(spec))
+        return group
 
     def _create_model_card(self, spec: ModelSpec) -> QFrame:
         card = QFrame()
