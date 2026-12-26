@@ -13,9 +13,11 @@ from PySide6.QtCore import QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -1001,22 +1003,163 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             logger.debug("Could not restore last SQLite project: %s", exc)
 
+    def _reset_empty_workspace(self) -> None:
+        self._audio_player.stop()
+        male_v, female_v = self._resolved_voices()
+        self.project = ProjectState(
+            source_language=self.cmb_src_lang.currentText(),
+            target_language=str(self.cmb_tgt_lang.currentData() or "km"),
+            voice_mode=self._current_voice_mode(),
+            male_voice=male_v,
+            female_voice=female_v,
+            design=self.project.design,
+        )
+        self.lbl_video_name.setText("No video loaded")
+        self._set_status("● Ready", "ready")
+        self.progress_bar.setValue(0)
+        self.preview_original.clear_video()
+        self.preview_design.clear_video()
+        self.dubbing_table.set_segments([])
+
     def _open_saved_project_picker(self) -> None:
-        projects = self.project_store.list_projects()
-        if not projects:
-            self._show_friendly_error("No Saved Projects", "No previous projects are saved in SQLite3 yet.")
-            return
-        labels = [f"{p['name']}  ({p['updated_at']})  [{p['id']}]" for p in projects]
-        choice, ok = QInputDialog.getItem(self, "Open Project (SQLite3)", "Select saved project:", labels, 0, False)
-        if not ok or not choice:
-            return
-        idx = labels.index(choice)
-        loaded = self.project_store.load_project(projects[idx]["id"])
-        if loaded is not None:
-            self._apply_loaded_project(loaded)
-            self.settings.last_project_id = loaded.id
+        """Modern SQLite3 Project History dialog with Open, Remove Selected, and Clear All History."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Project History (SQLite3) — Dub by OP")
+        dlg.setFixedSize(720, 440)
+
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        hdr = QLabel("Saved Projects History")
+        hdr.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC;")
+        sub = QLabel("Double-click a project to open, or remove old project history & cached workspaces.")
+        sub.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        lay.addWidget(hdr)
+        lay.addWidget(sub)
+
+        tbl = QTableWidget(0, 3, dlg)
+        tbl.setHorizontalHeaderLabels(["Project Name", "Last Updated", "Source Video"])
+        tbl.verticalHeader().setVisible(False)
+        tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        tbl.setAlternatingRowColors(True)
+        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        tbl.setColumnWidth(1, 150)
+        lay.addWidget(tbl, 1)
+
+        projects_ref: list[dict] = []
+
+        def _reload_table() -> None:
+            projects_ref.clear()
+            projects_ref.extend(self.project_store.list_projects())
+            tbl.setRowCount(len(projects_ref))
+            for r, p in enumerate(projects_ref):
+                tbl.setItem(r, 0, QTableWidgetItem(p["name"]))
+                tbl.setItem(r, 1, QTableWidgetItem(p["updated_at"]))
+                tbl.setItem(r, 2, QTableWidgetItem(Path(p["source_video"]).name if p["source_video"] else "—"))
+            has_rows = len(projects_ref) > 0
+            btn_open.setEnabled(has_rows)
+            btn_remove.setEnabled(has_rows)
+            btn_clear.setEnabled(has_rows)
+            if has_rows:
+                tbl.selectRow(0)
+
+        def _open_selected() -> None:
+            row = tbl.currentRow()
+            if not (0 <= row < len(projects_ref)):
+                return
+            pid = projects_ref[row]["id"]
+            loaded = self.project_store.load_project(pid)
+            if loaded is not None:
+                self._apply_loaded_project(loaded)
+                self.settings.last_project_id = loaded.id
+                self.settings.save(self.paths.settings_file)
+                self._log(f"Loaded project from SQLite3: {loaded.name} ({len(loaded.segments)} segments)")
+                dlg.accept()
+
+        def _remove_selected() -> None:
+            row = tbl.currentRow()
+            if not (0 <= row < len(projects_ref)):
+                return
+            proj = projects_ref[row]
+            pid = proj["id"]
+            ans = QMessageBox.question(
+                dlg,
+                "Remove History",
+                f"Delete saved project '{proj['name']}' and its temporary workspace files?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            if self.project.id == pid:
+                self._reset_empty_workspace()
+            if self.settings.last_project_id == pid:
+                self.settings.last_project_id = ""
+                self.settings.save(self.paths.settings_file)
+            self.project_store.delete_project(pid, delete_files=True)
+            self._log(f"Removed project from history: {proj['name']} ({pid})")
+            _reload_table()
+
+        def _clear_all() -> None:
+            if not projects_ref:
+                return
+            ans = QMessageBox.question(
+                dlg,
+                "Clear All History",
+                f"Remove ALL {len(projects_ref)} saved project(s) from SQLite3 history and delete their temporary workspaces?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            self._reset_empty_workspace()
+            self.settings.last_project_id = ""
             self.settings.save(self.paths.settings_file)
-            self._log(f"Loaded project from SQLite3: {loaded.name} ({len(loaded.segments)} segments)")
+            removed = self.project_store.clear_all_projects(delete_files=True)
+            self._log(f"Cleared all project history ({removed} project(s) removed).")
+            _reload_table()
+
+        btn_row = QHBoxLayout()
+        btn_remove = QPushButton("Remove Selected")
+        btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_remove.setStyleSheet(
+            "QPushButton { background: #3F1D2B; color: #FDA4AF; border: 1px solid #881337; border-radius: 6px; padding: 6px 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #881337; color: #FFFFFF; }"
+        )
+        btn_remove.clicked.connect(_remove_selected)
+
+        btn_clear = QPushButton("Clear All History")
+        btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear.setStyleSheet(
+            "QPushButton { background: #1E293B; color: #FCA5A5; border: 1px solid #7F1D1D; border-radius: 6px; padding: 6px 12px; }"
+            "QPushButton:hover { background: #7F1D1D; color: #FFFFFF; }"
+        )
+        btn_clear.clicked.connect(_clear_all)
+
+        btn_open = QPushButton("Open Project")
+        btn_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open.setStyleSheet(
+            "QPushButton { background: #0284C7; color: #FFFFFF; border-radius: 6px; padding: 6px 16px; font-weight: 700; }"
+            "QPushButton:hover { background: #0369A1; }"
+        )
+        btn_open.clicked.connect(_open_selected)
+
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(dlg.reject)
+
+        btn_row.addWidget(btn_remove)
+        btn_row.addWidget(btn_clear)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_close)
+        btn_row.addWidget(btn_open)
+        lay.addLayout(btn_row)
+
+        tbl.cellDoubleClicked.connect(lambda _r, _c: _open_selected())
+        _reload_table()
+        dlg.exec()
 
     def _refresh_preset_dropdowns(self) -> None:
         names = self.project_store.list_presets()

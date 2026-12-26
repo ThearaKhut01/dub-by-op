@@ -169,6 +169,18 @@ class ProjectStore:
             if folder.exists():
                 shutil.rmtree(folder, ignore_errors=True)
 
+    def clear_all_projects(self, delete_files: bool = True) -> int:
+        projects = self.list_projects()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM projects")
+            conn.commit()
+        if delete_files:
+            for p in projects:
+                folder = self.paths.projects / p["id"]
+                if folder.exists():
+                    shutil.rmtree(folder, ignore_errors=True)
+        return len(projects)
+
     def save_preset(
         self,
         name: str,
