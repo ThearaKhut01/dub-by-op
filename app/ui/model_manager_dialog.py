@@ -7,7 +7,7 @@ import os
 import threading
 from typing import Dict, Optional
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -55,8 +55,78 @@ class _ModelDownloadThread(QThread):
             self.failed.emit(self.model_id, str(exc))
 
 
+class ModelDownloadCoordinator(QObject):
+    """Persistent background coordinator owning model download threads across ModelManagerDialog open/close."""
+
+    progress = Signal(object)
+    finished_ok = Signal(str)
+    failed = Signal(str, str)
+    state_changed = Signal()
+
+    def __init__(self, manager: ModelManager, parent=None) -> None:
+        super().__init__(parent)
+        self.manager = manager
+        self._threads: Dict[str, _ModelDownloadThread] = {}
+        self._latest_progress: Dict[str, DownloadProgress] = {}
+
+    def is_downloading(self, model_id: str) -> bool:
+        th = self._threads.get(model_id)
+        return th is not None and th.isRunning()
+
+    def latest_progress(self, model_id: str) -> Optional[DownloadProgress]:
+        return self._latest_progress.get(model_id)
+
+    def active_model_ids(self) -> list[str]:
+        return [mid for mid, th in self._threads.items() if th.isRunning()]
+
+    def start_download(self, model_id: str) -> bool:
+        if self.is_downloading(model_id):
+            return False
+        th = _ModelDownloadThread(self.manager, model_id, self)
+        th.progress.connect(self._on_progress)
+        th.finished_ok.connect(self._on_finished)
+        th.failed.connect(self._on_failed)
+        self._threads[model_id] = th
+        self.state_changed.emit()
+        th.start()
+        return True
+
+    def cancel_download(self, model_id: str) -> None:
+        th = self._threads.get(model_id)
+        if th is not None:
+            th.cancel()
+
+    def cancel_all(self, wait_ms: int = 3000) -> None:
+        for th in list(self._threads.values()):
+            if th.isRunning():
+                th.cancel()
+        for th in list(self._threads.values()):
+            if th.isRunning():
+                th.wait(wait_ms)
+
+    def _on_progress(self, prog: DownloadProgress) -> None:
+        self._latest_progress[prog.model_id] = prog
+        self.progress.emit(prog)
+
+    def _on_finished(self, model_id: str) -> None:
+        th = self._threads.pop(model_id, None)
+        self._latest_progress.pop(model_id, None)
+        if th is not None:
+            th.deleteLater()
+        self.finished_ok.emit(model_id)
+        self.state_changed.emit()
+
+    def _on_failed(self, model_id: str, error: str) -> None:
+        th = self._threads.pop(model_id, None)
+        self._latest_progress.pop(model_id, None)
+        if th is not None:
+            th.deleteLater()
+        self.failed.emit(model_id, error)
+        self.state_changed.emit()
+
+
 class ModelManagerDialog(QDialog):
-    """Numbered 5-step Model Manager with resumable downloads, disk checks, active toggle, and delete controls."""
+    """Numbered 5-step Model Manager with persistent background downloads, disk checks, active toggle, and delete controls."""
 
     modelsUpdated = Signal()
 
@@ -68,13 +138,19 @@ class ModelManagerDialog(QDialog):
         parent=None,
         initial_step: int = 1,
         auto_download_model_id: Optional[str] = None,
+        download_coordinator: Optional[ModelDownloadCoordinator] = None,
     ) -> None:
         super().__init__(parent)
         self.manager = manager
         self.settings = settings
         self.hardware = hardware
-        self._active_threads: Dict[str, _ModelDownloadThread] = {}
+        self.coordinator = download_coordinator or ModelDownloadCoordinator(manager, self)
         self._card_widgets: Dict[str, Dict[str, QWidget]] = {}
+
+        self.coordinator.progress.connect(self._on_download_progress)
+        self.coordinator.finished_ok.connect(self._on_download_finished)
+        self.coordinator.failed.connect(self._on_download_failed)
+        self.coordinator.state_changed.connect(self._refresh_all_cards)
 
         self.setWindowTitle("Model Manager — Dub by OP")
         self.setFixedSize(900, 620)
@@ -346,18 +422,33 @@ class ModelManagerDialog(QDialog):
                 continue
             installed = self.manager.is_installed(spec.id)
             active = self._is_active_model(spec)
-            downloading = spec.id in self._active_threads
+            downloading = self.coordinator.is_downloading(spec.id)
 
             lbl_status: QLabel = widgets["status"]  # type: ignore
+            bar: QProgressBar = widgets["bar"]  # type: ignore
             btn_dl: QPushButton = widgets["dl"]  # type: ignore
             btn_active: QPushButton = widgets["active"]  # type: ignore
             btn_del: QPushButton = widgets["del"]  # type: ignore
 
             if downloading:
+                bar.setVisible(True)
+                last_prog = self.coordinator.latest_progress(spec.id)
+                if last_prog is not None:
+                    bar.setValue(last_prog.percent)
+                    mb_done = last_prog.bytes_downloaded / (1024 * 1024)
+                    mb_tot = max(0.01, last_prog.total_bytes / (1024 * 1024))
+                    lbl_status.setText(
+                        f"Downloading {last_prog.file_name} ({last_prog.file_index}/{last_prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({last_prog.percent}%)"
+                    )
+                    lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
+                else:
+                    lbl_status.setText("Downloading in background...")
+                    lbl_status.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
                 btn_dl.setText("Cancel")
                 btn_active.setEnabled(False)
                 btn_del.setEnabled(False)
             elif installed:
+                bar.setVisible(False)
                 size_mb = self.manager.installed_size_bytes(spec.id) / (1024 * 1024)
                 lbl_status.setText(f"{'ACTIVE • ' if active else ''}Installed ({size_mb:.1f} MB)")
                 lbl_status.setStyleSheet(
@@ -371,6 +462,7 @@ class ModelManagerDialog(QDialog):
                 btn_active.setText("Active" if active else "Set Active")
                 btn_del.setEnabled(True)
             else:
+                bar.setVisible(False)
                 lbl_status.setText("Not downloaded")
                 lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
                 btn_dl.setText("Download")
@@ -394,8 +486,8 @@ class ModelManagerDialog(QDialog):
         )
 
     def _start_or_cancel_download(self, model_id: str) -> None:
-        if model_id in self._active_threads:
-            self._active_threads[model_id].cancel()
+        if self.coordinator.is_downloading(model_id):
+            self.coordinator.cancel_download(model_id)
             return
 
         spec = self.manager.get_spec(model_id)
@@ -415,13 +507,8 @@ class ModelManagerDialog(QDialog):
         bar.setVisible(True)
         bar.setValue(0)
 
-        th = _ModelDownloadThread(self.manager, model_id, self)
-        th.progress.connect(self._on_download_progress)
-        th.finished_ok.connect(self._on_download_finished)
-        th.failed.connect(self._on_download_failed)
-        self._active_threads[model_id] = th
+        self.coordinator.start_download(model_id)
         self._refresh_all_cards()
-        th.start()
 
     def _on_download_progress(self, prog: DownloadProgress) -> None:
         widgets = self._card_widgets.get(prog.model_id)
@@ -436,9 +523,9 @@ class ModelManagerDialog(QDialog):
         lbl.setText(
             f"Downloading {prog.file_name} ({prog.file_index}/{prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({prog.percent}%)"
         )
+        lbl.setStyleSheet("color: #38BDF8; font-size: 11px; border: none;")
 
     def _on_download_finished(self, model_id: str) -> None:
-        self._active_threads.pop(model_id, None)
         widgets = self._card_widgets.get(model_id)
         if widgets:
             widgets["bar"].setVisible(False)
@@ -446,12 +533,33 @@ class ModelManagerDialog(QDialog):
         self.modelsUpdated.emit()
 
     def _on_download_failed(self, model_id: str, error: str) -> None:
-        self._active_threads.pop(model_id, None)
         widgets = self._card_widgets.get(model_id)
         if widgets:
             widgets["bar"].setVisible(False)
             widgets["status"].setText(error)  # type: ignore
         self._refresh_all_cards()
+
+    def _disconnect_coordinator(self) -> None:
+        for sig, slot in (
+            (self.coordinator.progress, self._on_download_progress),
+            (self.coordinator.finished_ok, self._on_download_finished),
+            (self.coordinator.failed, self._on_download_failed),
+            (self.coordinator.state_changed, self._refresh_all_cards),
+        ):
+            try:
+                sig.disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass
+
+    def done(self, result: int) -> None:
+        # Detach UI slots only -- keep background downloads running inside coordinator!
+        self._disconnect_coordinator()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        # Closing the dialog never stops background model downloads
+        self._disconnect_coordinator()
+        super().closeEvent(event)
 
     def _set_active(self, model_id: str) -> None:
         self.manager.select_active_model(model_id)

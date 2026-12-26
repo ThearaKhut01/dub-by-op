@@ -70,7 +70,7 @@ from app.engines.stt_sensevoice import SenseVoiceSTTEngine
 from app.engines.stt_whisper import FasterWhisperSTTEngine
 from app.engines.translator import TranslationEngine
 from app.ui.dubbing_table import DubbingTableWidget
-from app.ui.model_manager_dialog import ModelManagerDialog
+from app.ui.model_manager_dialog import ModelDownloadCoordinator, ModelManagerDialog
 from app.ui.preview_widget import VideoPreviewCanvas
 from app.ui.providers_dialog import ProvidersDialog, WebGeminiAssistDialog
 from app.ui.window_chrome import apply_dark_titlebar, load_app_icon, load_brand_pixmap
@@ -121,6 +121,9 @@ class MainWindow(QMainWindow):
             base_url=settings.local_web_base_url,
             default_browser=settings.local_web_browser,
         )
+        self.model_downloads = ModelDownloadCoordinator(self.model_manager, parent=self)
+        self.model_downloads.finished_ok.connect(self._on_background_model_downloaded)
+        self.model_downloads.failed.connect(self._on_background_model_download_failed)
         self.hardware = detect_hardware(paths.cuda_pack, force_cpu=settings.force_cpu)
 
         # Engines (lazy-loaded & managed by GLOBAL_MEMORY_REGISTRY)
@@ -1949,6 +1952,13 @@ class MainWindow(QMainWindow):
         self._start_worker(_work, lambda _: self._refresh_batch_table())
 
     # ------------------------------------------------------------------ Dialogs & Logging
+    def _on_background_model_downloaded(self, model_id: str) -> None:
+        self._log(f"Model download complete: {model_id}")
+        self._refresh_readiness_badges()
+
+    def _on_background_model_download_failed(self, model_id: str, error: str) -> None:
+        self._log(f"Model download stopped ({model_id}): {error}")
+
     def _open_model_manager(
         self,
         initial_step: int = 1,
@@ -1961,6 +1971,7 @@ class MainWindow(QMainWindow):
             self,
             initial_step=initial_step,
             auto_download_model_id=auto_download_model_id,
+            download_coordinator=self.model_downloads,
         )
         dlg.modelsUpdated.connect(self._refresh_readiness_badges)
         dlg.exec()
@@ -1985,6 +1996,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._auto_save_project()
+        if hasattr(self, "model_downloads") and self.model_downloads is not None:
+            self.model_downloads.cancel_all()
         if self.local_server is not None:
             self.local_server.stop()
         GLOBAL_MEMORY_REGISTRY.unload_all()
