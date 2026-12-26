@@ -21,6 +21,11 @@ from app.core.key_store import KeyPoolManager
 from app.core.model_manager import ModelManager
 from app.core.project_store import ProjectStore
 from app.ui.main_window import MainWindow
+from app.ui.window_chrome import (
+    install_global_dark_titlebar,
+    load_app_icon,
+    set_windows_app_id,
+)
 
 DARK_STYLESHEET = """
 QWidget {
@@ -143,6 +148,7 @@ def _install_crash_handler(logs_dir: Path) -> None:
 
 
 def main() -> int:
+    set_windows_app_id()
     paths = StoragePaths.resolve()
     configure_logging(paths.logs)
     _install_crash_handler(paths.logs)
@@ -154,8 +160,10 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setWindowIcon(load_app_icon())
     app.setFont(QFont("Segoe UI", 9))
     app.setStyleSheet(DARK_STYLESHEET)
+    _chrome_filter = install_global_dark_titlebar(app)
 
     window = MainWindow(
         paths=paths,

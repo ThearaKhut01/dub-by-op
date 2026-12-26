@@ -53,6 +53,8 @@ $PyInstallerArgs = @(
     "--onedir",
     "--windowed",
     "--name", "Dub by OP",
+    "--icon", "app\assets\app_icon.ico",
+    "--add-data", "app\assets;app\assets",
     "--collect-data", "sherpa_onnx",
     "--collect-binaries", "sherpa_onnx",
     "--collect-binaries", "onnxruntime",
@@ -91,6 +93,7 @@ Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
+SetupIconFile=$RepoRoot\app\assets\app_icon.ico
 
 [Files]
 Source: "$DistDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

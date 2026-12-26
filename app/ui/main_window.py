@@ -70,6 +70,7 @@ from app.ui.dubbing_table import DubbingTableWidget
 from app.ui.model_manager_dialog import ModelManagerDialog
 from app.ui.preview_widget import VideoPreviewCanvas
 from app.ui.providers_dialog import ProvidersDialog
+from app.ui.window_chrome import apply_dark_titlebar, load_app_icon, load_brand_pixmap
 
 logger = logging.getLogger("dub_by_op.ui")
 
@@ -148,8 +149,10 @@ class MainWindow(QMainWindow):
         self._audio_player.setAudioOutput(self._audio_out)
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — AI Video Dubbing Studio")
+        self.setWindowIcon(load_app_icon())
         self.resize(1460, 920)
         self._build_ui()
+        apply_dark_titlebar(self)
         self._refresh_preset_dropdowns()
         self._refresh_readiness_badges()
         self._log(
@@ -236,12 +239,26 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(12, 12, 12, 12)
         lay.setSpacing(8)
 
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(10)
+        brand_pm = load_brand_pixmap(38)
+        if brand_pm is not None:
+            lbl_logo = QLabel()
+            lbl_logo.setPixmap(brand_pm)
+            lbl_logo.setFixedSize(38, 38)
+            lbl_logo.setStyleSheet("border: none; background: transparent;")
+            brand_row.addWidget(lbl_logo)
+
+        brand_text_col = QVBoxLayout()
+        brand_text_col.setSpacing(1)
         brand = QLabel("Dub by OP")
-        brand.setStyleSheet("font-size: 18px; font-weight: 800; color: #38BDF8; border: none;")
+        brand.setStyleSheet("font-size: 17px; font-weight: 800; color: #38BDF8; border: none; background: transparent;")
         sub = QLabel("AI Video Dubbing Studio")
-        sub.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
-        lay.addWidget(brand)
-        lay.addWidget(sub)
+        sub.setStyleSheet("color: #94A3B8; font-size: 11px; border: none; background: transparent;")
+        brand_text_col.addWidget(brand)
+        brand_text_col.addWidget(sub)
+        brand_row.addLayout(brand_text_col, 1)
+        lay.addLayout(brand_row)
 
         hw_badge = QLabel(
             f"● {self.hardware.preferred_device.upper()} — "
