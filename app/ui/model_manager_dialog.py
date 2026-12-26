@@ -96,6 +96,7 @@ class ModelManagerDialog(QDialog):
         hw_lbl.setStyleSheet("color: #38BDF8; font-size: 11px;")
 
         self.nav = QListWidget()
+        self.nav.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.nav.setFixedWidth(210)
         self.nav.addItems(
             [

@@ -51,6 +51,7 @@ class ProvidersDialog(QDialog):
 
         # Left sidebar
         self.sidebar = QListWidget()
+        self.sidebar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.sidebar.setFixedWidth(180)
         self.sidebar.addItems(["Keys & endpoints", "Live Monitor"])
         self.sidebar.setCurrentRow(0)

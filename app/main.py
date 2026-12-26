@@ -33,6 +33,10 @@ QWidget {
     color: #E2E8F0;
     font-family: "Segoe UI", "Leelawadee UI", sans-serif;
     font-size: 12px;
+    outline: none;
+}
+QPushButton:focus, QListWidget:focus, QListWidget::item:focus, QTableWidget:focus, QTabBar::tab:focus, QCheckBox:focus, QComboBox:focus {
+    outline: none;
 }
 QMainWindow {
     background-color: #060B16;

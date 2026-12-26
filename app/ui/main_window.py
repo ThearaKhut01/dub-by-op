@@ -347,6 +347,16 @@ class MainWindow(QMainWindow):
         self.btn_step_stt = QPushButton("2. Transcribe + Auto-Gender")
         self.btn_step_tr = QPushButton("3. Translate Track")
         self.btn_step_tts = QPushButton("4. Generate Edge TTS")
+
+        self.btn_auto_dub = QPushButton("⚡ Auto Dub (Steps 1 → 4)")
+        self.btn_auto_dub.setToolTip("Automatically run Vocal Separation, Transcribe, Translate, and Edge TTS — then review before Export")
+        self.btn_auto_dub.setStyleSheet(
+            "QPushButton { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7C3AED, stop:1 #0284C7); "
+            "color: #FFFFFF; font-weight: 700; border: 1px solid #38BDF8; border-radius: 6px; padding: 8px; }"
+            "QPushButton:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6D28D9, stop:1 #0369A1); }"
+            "QPushButton:disabled { background: #1E293B; color: #475569; border-color: #1E293B; }"
+        )
+
         self.btn_step_exp = QPushButton("5. Export Dubbed MP4")
         self.btn_step_exp.setStyleSheet(
             "QPushButton { background: #059669; color: #FFF; font-weight: 700; border-radius: 6px; padding: 8px; }"
@@ -357,9 +367,17 @@ class MainWindow(QMainWindow):
         self.btn_step_stt.clicked.connect(self._run_transcribe_and_gender)
         self.btn_step_tr.clicked.connect(self._run_translate)
         self.btn_step_tts.clicked.connect(self._run_generate_all_tts)
+        self.btn_auto_dub.clicked.connect(self._run_auto_dub)
         self.btn_step_exp.clicked.connect(self._run_export_video)
 
-        for btn in (self.btn_step_sep, self.btn_step_stt, self.btn_step_tr, self.btn_step_tts, self.btn_step_exp):
+        for btn in (
+            self.btn_step_sep,
+            self.btn_step_stt,
+            self.btn_step_tr,
+            self.btn_step_tts,
+            self.btn_auto_dub,
+            self.btn_step_exp,
+        ):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             lay.addWidget(btn)
 
@@ -996,6 +1014,7 @@ class MainWindow(QMainWindow):
             self.btn_step_stt,
             self.btn_step_tr,
             self.btn_step_tts,
+            self.btn_auto_dub,
             self.btn_step_exp,
         ):
             btn.setEnabled(not busy)
@@ -1275,6 +1294,149 @@ class MainWindow(QMainWindow):
             run_dir, rate = res  # type: ignore[misc]
             self.dubbing_table.set_segments(self.project.segments)
             self._log(f"Edge TTS batch complete ({rate * 100:.1f}% success) -> {run_dir}")
+
+        self._start_worker(_work, _done)
+
+    def _run_auto_dub(self) -> None:
+        """One-click Auto Dub: Steps 1 -> 4 (Separation -> Transcribe+Gender -> Translate -> Edge TTS).
+        Leaves Step 5 (Export Dubbed MP4) as a normal manual click after review/design tweaks."""
+        if not self.project.extracted_audio:
+            self._show_friendly_error("No Video Loaded", "Please click 'Import Video' first before running Auto Dub.")
+            return
+
+        do_sep = self.chk_sep.isChecked()
+        sep_model = self.settings.active_separator_model
+        stt_model = self.settings.active_stt_model
+
+        if do_sep and not self._ensure_model_ready(sep_model, step_num=2, feature_name="Vocal / BGM Separation"):
+            return
+        if not self._ensure_model_ready(stt_model, step_num=1, feature_name="Speech-to-Text Transcription"):
+            return
+        if not self._ensure_provider_ready():
+            return
+
+        ws = self.project_store.project_workspace(self.project.id)
+        sep_dir = self.model_manager.model_dir(sep_model)
+        stt_dir = self.model_manager.model_dir(stt_model)
+        gender_model = self.settings.active_gender_model
+        gender_dir = self.model_manager.model_dir(gender_model)
+        src_lang = self.cmb_src_lang.currentText()
+        target_lang = str(self.cmb_tgt_lang.currentData() or "km")
+        voice_mode = self._current_voice_mode()
+        auto_gender = self.chk_auto_gender.isChecked()
+        male_v, female_v = self._resolved_voices()
+        prov = self.settings.active_translation_provider
+        tr_model = (
+            self.settings.gemini_model
+            if prov == "gemini"
+            else self.settings.openai_model
+            if prov == "openai"
+            else self.settings.custom_openai_model
+        )
+        gguf = self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf"
+
+        def _work(cb):
+            vocals_path = self.project.vocals_wav
+            bgm_path = self.project.bgm_wav
+
+            # Step 1: Vocal Separation (0% -> 22%)
+            if do_sep:
+                cb(2, "Auto Dub [1/4]: Separating Vocals & BGM...")
+                sep_res = self.separator.separate(
+                    Path(self.project.extracted_audio),
+                    ws / "stems",
+                    model_id=sep_model,
+                    model_dir=sep_dir,
+                    progress_cb=lambda p, m: cb(2 + int(p * 0.20), f"[1/4] {m}"),
+                )
+                vocals_path = str(sep_res.vocals_wav)
+                bgm_path = str(sep_res.bgm_wav)
+
+            speech_audio = vocals_path or self.project.extracted_audio
+
+            # Step 2: Transcribe + Auto-Gender (22% -> 52%)
+            cb(24, "Auto Dub [2/4]: Transcribing speech...")
+            if stt_model.startswith("whisper-"):
+                segs = self.stt_whisper.transcribe(
+                    speech_audio,
+                    model_id=stt_model,
+                    model_dir=stt_dir,
+                    language=src_lang,
+                    progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
+                )
+            else:
+                segs = self.stt_sensevoice.transcribe(
+                    speech_audio,
+                    model_dir=stt_dir,
+                    language=src_lang,
+                    progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
+                )
+
+            if not segs:
+                raise RuntimeError("No speech segments were detected in the audio track.")
+
+            if voice_mode in ("male_only", "female_only"):
+                forced = "male" if voice_mode == "male_only" else "female"
+                v_id = male_v if forced == "male" else female_v
+                for s in segs:
+                    s.gender = forced
+                    s.voice_id = v_id
+                    s.gender_source = "forced"
+                    s.gender_confidence = 1.0
+            elif auto_gender:
+                self.gender_engine.detect_for_segments(
+                    speech_audio,
+                    segs,
+                    model_id=gender_model,
+                    model_dir=gender_dir,
+                    male_voice=male_v,
+                    female_voice=female_v,
+                    progress_cb=lambda p, m: cb(44 + int(p * 0.08), f"[2/4] {m}"),
+                )
+
+            # Step 3: Translate Track (52% -> 74%)
+            cb(54, f"Auto Dub [3/4]: Translating {len(segs)} lines ({prov})...")
+            self.translator.translate_segments(
+                segs,
+                provider=prov,
+                target_lang=target_lang,
+                model=tr_model,
+                custom_base_url=self.settings.custom_openai_base_url,
+                offline_gguf_path=gguf,
+                progress_cb=lambda p, m: cb(54 + int(p * 0.20), f"[3/4] {m}"),
+            )
+
+            # Step 4: Generate Edge TTS (74% -> 100%)
+            cb(75, "Auto Dub [4/4]: Synthesizing dubbed voice track...")
+            run_dir, rate = self.tts_engine.synthesize_segments(
+                segs,
+                project_dub_root=ws / "dub",
+                male_voice=male_v,
+                female_voice=female_v,
+                target_language=target_lang,
+                progress_cb=lambda p, m: cb(75 + int(p * 0.24), f"[4/4] {m}"),
+            )
+            return {
+                "vocals_wav": vocals_path,
+                "bgm_wav": bgm_path,
+                "segments": segs,
+                "run_dir": run_dir,
+                "rate": rate,
+            }
+
+        def _done(res):
+            self.project.vocals_wav = res["vocals_wav"]
+            self.project.bgm_wav = res["bgm_wav"]
+            self.project.segments = res["segments"]
+            self.dubbing_table.set_voices(male_v, female_v)
+            self.dubbing_table.set_segments(self.project.segments)
+            if self.project.segments:
+                first = self.project.segments[0]
+                self.preview_original.set_sample_caption(first.translated_text or first.source_text)
+            self._log(
+                f"Auto Dub complete ({len(self.project.segments)} lines, {res['rate'] * 100:.1f}% TTS ready). "
+                "Review lines & Design Studio, then click '5. Export Dubbed MP4'."
+            )
 
         self._start_worker(_work, _done)
 
