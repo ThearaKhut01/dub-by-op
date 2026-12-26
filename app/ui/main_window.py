@@ -33,7 +33,6 @@ from qfluentwidgets import (
     CardWidget,
     CheckBox,
     ComboBox,
-    ElevatedCardWidget,
     FluentIcon,
     FluentWindow,
     InfoBar,
@@ -47,6 +46,7 @@ from qfluentwidgets import (
     ProgressBar,
     PushButton,
     SegmentedWidget,
+    SimpleCardWidget,
     Slider,
     SpinBox,
     StrongBodyLabel,
@@ -287,6 +287,10 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.batch_interface, FluentIcon.TILES, "Batch Queue")
         self.addSubInterface(self.log_interface, FluentIcon.COMMAND_PROMPT, "Live Log")
 
+        # Keep single smooth Windows 11 pop-up distance uniform across all 3 sub-interfaces
+        for ani_info in self.stackedWidget.view.aniInfos:
+            ani_info.deltaY = 36
+
         # Bottom navigation items: Models, Providers, Dark/Light Theme Toggle
         self.navigationInterface.addItem(
             routeKey="nav_models",
@@ -316,28 +320,33 @@ class MainWindow(FluentWindow):
             tooltip="Toggle Dark / Light theme",
         )
 
+    def switchTo(self, interface: QWidget) -> None:
+        if self.stackedWidget.currentWidget() is interface:
+            return
+        super().switchTo(interface)
+
     def _toggle_theme(self) -> None:
         toggleTheme()
         self._refresh_readiness_badges()
         mode_name = "Dark" if isDarkTheme() else "Light"
         InfoBar.success(
             "Theme Switched",
-            f"Switched to Windows 11 Fluent {mode_name} mode.",
+            f"Switched to {mode_name} mode.",
             duration=1800,
             position=InfoBarPosition.TOP_RIGHT,
             parent=self,
         )
 
     @staticmethod
-    def _wrap_card(widget: QWidget) -> ElevatedCardWidget:
-        card = ElevatedCardWidget()
+    def _wrap_card(widget: QWidget) -> SimpleCardWidget:
+        card = SimpleCardWidget()
         lay = QVBoxLayout(card)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.addWidget(widget)
         return card
 
-    def _build_workflow_sidebar(self) -> ElevatedCardWidget:
-        card = ElevatedCardWidget(self.studio_interface)
+    def _build_workflow_sidebar(self) -> SimpleCardWidget:
+        card = SimpleCardWidget(self.studio_interface)
         card.setFixedWidth(282)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(16, 14, 16, 14)

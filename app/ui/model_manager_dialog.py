@@ -23,7 +23,6 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
-    ElevatedCardWidget,
     FluentIcon,
     InfoBar,
     InfoBarPosition,
@@ -32,6 +31,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     ProgressBar,
     PushButton,
+    SimpleCardWidget,
     StrongBodyLabel,
     SubtitleLabel,
     ToolTipFilter,
@@ -316,8 +316,8 @@ class ModelManagerDialog(QDialog):
         title: str,
         subtitle: str,
         specs: list[ModelSpec],
-    ) -> ElevatedCardWidget:
-        group = ElevatedCardWidget(self)
+    ) -> SimpleCardWidget:
+        group = SimpleCardWidget(self)
         g_lay = QVBoxLayout(group)
         g_lay.setContentsMargins(16, 14, 16, 16)
         g_lay.setSpacing(10)
@@ -385,7 +385,7 @@ class ModelManagerDialog(QDialog):
         return card
 
     def _build_storage_page(self) -> QWidget:
-        page = ElevatedCardWidget(self)
+        page = SimpleCardWidget(self)
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)

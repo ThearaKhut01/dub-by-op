@@ -24,7 +24,6 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     ComboBox,
-    ElevatedCardWidget,
     FluentIcon,
     InfoBar,
     InfoBarPosition,
@@ -34,6 +33,7 @@ from qfluentwidgets import (
     PasswordLineEdit,
     PrimaryPushButton,
     PushButton,
+    SimpleCardWidget,
     StrongBodyLabel,
     SubtitleLabel,
     TableWidget,
@@ -161,7 +161,7 @@ class ProvidersDialog(QDialog):
             self._refresh_monitor()
 
     def _build_keys_page(self) -> QWidget:
-        page = ElevatedCardWidget(self)
+        page = SimpleCardWidget(self)
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
@@ -229,7 +229,7 @@ class ProvidersDialog(QDialog):
         return page
 
     def _build_web_accounts_page(self) -> QWidget:
-        page = ElevatedCardWidget(self)
+        page = SimpleCardWidget(self)
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(10)
@@ -290,7 +290,7 @@ class ProvidersDialog(QDialog):
         return page
 
     def _build_monitor_page(self) -> QWidget:
-        page = ElevatedCardWidget(self)
+        page = SimpleCardWidget(self)
         lay = QVBoxLayout(page)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(10)
