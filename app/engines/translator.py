@@ -4,6 +4,7 @@ with multi-key HTTP failover, cooldown tracking, and Khmer mixed-script leak ver
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import re
@@ -46,7 +47,7 @@ def _http_post_json(
     url: str,
     payload: Dict[str, object],
     headers: Dict[str, str],
-    timeout: float = 45.0,
+    timeout: float = 75.0,
 ) -> Dict[str, object]:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
@@ -65,6 +66,8 @@ def _http_post_json(
         raise ProviderHTTPError(exc.code, err_body or str(exc.reason), retry_after=retry_after) from exc
     except urllib.error.URLError as exc:
         raise ProviderHTTPError(503, f"Network error: {exc.reason}") from exc
+    except (TimeoutError, http.client.HTTPException, OSError) as exc:
+        raise ProviderHTTPError(504, f"Connection timed out: {exc}") from exc
 
 
 def _extract_json_array(raw: str, expected_len: int) -> List[str]:
@@ -168,62 +171,40 @@ class TranslationEngine:
     ) -> List[str]:
         prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
 
-        # Ordered candidate Gemini models: user's chosen model first, then resilient fallbacks on 503 high demand
-        fallback_models = [model]
-        for fb in ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
-            if fb not in fallback_models:
-                fallback_models.append(fb)
-
         def _invoke(api_key: str) -> List[str]:
-            last_transient: Optional[ProviderHTTPError] = None
-            for m_idx, cand_model in enumerate(fallback_models):
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{urllib.parse.quote(cand_model)}:generateContent?key={urllib.parse.quote(api_key)}"
-                )
-                payload = {
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.2},
-                }
-                # Retry transient 503/5xx up to 2 times with short backoff on the primary model before falling back
-                max_tries = 2 if m_idx == 0 else 1
-                for attempt in range(max_tries):
-                    try:
-                        resp = self._http_post(url, payload, {"Content-Type": "application/json"})
-                        candidates = resp.get("candidates") or []
-                        if not candidates:
-                            raise ValueError(f"Gemini returned empty candidates: {resp}")
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        raw_text = "".join(str(p.get("text", "")) for p in parts)
-                        return _extract_json_array(raw_text, len(lines))
-                    except ProviderHTTPError as exc:
-                        if exc.status_code in (500, 502, 503, 504):
-                            last_transient = exc
-                            if attempt + 1 < max_tries:
-                                wait_s = 1.5 * (attempt + 1)
-                                logger.warning(
-                                    "Gemini '%s' returned HTTP %d (high demand); retrying in %.1fs...",
-                                    cand_model,
-                                    exc.status_code,
-                                    wait_s,
-                                )
-                                time.sleep(wait_s)
-                                continue
-                            logger.warning(
-                                "Gemini '%s' unavailable (HTTP %d); trying fallback model...",
-                                cand_model,
-                                exc.status_code,
-                            )
-                            break
-                        if exc.status_code == 404 and m_idx + 1 < len(fallback_models):
-                            logger.warning("Gemini model '%s' not found (404); trying fallback model...", cand_model)
-                            last_transient = exc
-                            break
-                        # 401/402/429 -> bubble up immediately for multi-key failover
-                        raise
-            if last_transient is not None:
-                raise last_transient
-            raise ProviderHTTPError(503, "All Gemini models are currently overloaded. Please retry shortly.")
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
+            )
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.2},
+            }
+            # Retry transient 503/504 high-demand spikes on the selected model only (never call deprecated old models)
+            max_tries = 4
+            for attempt in range(max_tries):
+                try:
+                    resp = self._http_post(url, payload, {"Content-Type": "application/json"})
+                    candidates = resp.get("candidates") or []
+                    if not candidates:
+                        raise ValueError(f"Gemini returned empty candidates: {resp}")
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    raw_text = "".join(str(p.get("text", "")) for p in parts)
+                    return _extract_json_array(raw_text, len(lines))
+                except ProviderHTTPError as exc:
+                    if exc.status_code in (500, 502, 503, 504) and attempt + 1 < max_tries:
+                        wait_s = 2.0 * (2**attempt)  # 2s, 4s, 8s
+                        logger.warning(
+                            "Gemini '%s' returned HTTP %d (temporary high demand); retrying in %.0fs (%d/%d)...",
+                            model,
+                            exc.status_code,
+                            wait_s,
+                            attempt + 1,
+                            max_tries,
+                        )
+                        time.sleep(wait_s)
+                        continue
+                    raise
 
         return self._call_with_key_failover("gemini", _invoke, explicit_keys=explicit_keys)
 
