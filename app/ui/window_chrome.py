@@ -8,13 +8,122 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QDialog, QWidget
 from qfluentwidgets import Dialog, isDarkTheme
 
 _APP_ICON_CACHE: Optional[QIcon] = None
 _BUNDLED_KHMER_FONTS: List[str] = []
+
+SINGLE_INSTANCE_SERVER_NAME = "OPStudio.DubByOP.SingleInstance"
+SINGLE_INSTANCE_MUTEX_NAME = "OPStudio.DubByOP.SingleInstanceMutex"
+
+
+class SingleInstanceGuard(QObject):
+    """Enforces a single running desktop instance and focuses the existing window on duplicate launch."""
+
+    activationRequested = Signal()
+
+    def __init__(
+        self,
+        server_name: str = SINGLE_INSTANCE_SERVER_NAME,
+        mutex_name: str = SINGLE_INSTANCE_MUTEX_NAME,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.server_name = server_name
+        self.mutex_name = mutex_name
+        self._server: Optional[QLocalServer] = None
+        self._mutex_handle: Optional[int] = None
+
+    def acquire_or_activate_existing(self) -> bool:
+        """Return True if this process is the primary instance.
+        Return False if another instance is already running (after signaling it to come to the front)."""
+        # 1. Try signaling an already-running primary instance over QLocalSocket
+        probe = QLocalSocket(self)
+        probe.connectToServer(self.server_name)
+        if probe.waitForConnected(250):
+            try:
+                probe.write(b"ACTIVATE")
+                probe.flush()
+                probe.waitForBytesWritten(250)
+            finally:
+                probe.disconnectFromServer()
+                probe.close()
+            return False
+
+        # 2. Acquire OS-level named mutex on Windows (also honored by Inno Setup AppMutex)
+        if sys.platform == "win32":
+            try:
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.CreateMutexW(None, False, self.mutex_name)
+                last_err = kernel32.GetLastError()
+                ERROR_ALREADY_EXISTS = 183
+                if handle and last_err == ERROR_ALREADY_EXISTS:
+                    kernel32.CloseHandle(handle)
+                    return False
+                self._mutex_handle = int(handle) if handle else None
+            except Exception:
+                pass
+
+        # 3. Clean up any stale socket left after a previous crash and start QLocalServer
+        QLocalServer.removeServer(self.server_name)
+        server = QLocalServer(self)
+        server.newConnection.connect(self._on_new_connection)
+        if server.listen(self.server_name):
+            self._server = server
+        return True
+
+    def _on_new_connection(self) -> None:
+        if self._server is None:
+            return
+        while self._server.hasPendingConnections():
+            sock = self._server.nextPendingConnection()
+            if sock is None:
+                continue
+            sock.waitForReadyRead(150)
+            _ = sock.readAll()
+            sock.disconnectFromServer()
+            sock.close()
+            self.activationRequested.emit()
+
+    def release(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.close()
+            except Exception:
+                pass
+            self._server = None
+        if self._mutex_handle and sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
+            except Exception:
+                pass
+            self._mutex_handle = None
+
+
+def bring_window_to_front(window: QWidget) -> None:
+    """Restore a minimized/background window and bring it cleanly to the foreground."""
+    if window.isMinimized():
+        window.showNormal()
+    elif not window.isVisible():
+        window.show()
+    window.setWindowState((window.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+    window.raise_()
+    window.activateWindow()
+    if sys.platform == "win32":
+        try:
+            hwnd = int(window.winId())
+            if hwnd:
+                user32 = ctypes.windll.user32
+                SW_RESTORE = 9
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
 
 
 class FluentMessageDialog(Dialog):

@@ -112,6 +112,7 @@ $IssContent = @"
 AppName=Dub by OP
 AppVersion=$Version
 AppPublisher=OP Studio
+AppMutex=OPStudio.DubByOP.SingleInstanceMutex
 DefaultDirName={autopf}\Dub by OP
 DefaultGroupName=Dub by OP
 OutputDir=$RepoRoot\dist

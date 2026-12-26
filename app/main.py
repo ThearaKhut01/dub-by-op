@@ -25,6 +25,8 @@ from app.core.project_store import ProjectStore
 from app.ui.main_window import MainWindow
 from app.ui.window_chrome import (
     FluentMessageDialog,
+    SingleInstanceGuard,
+    bring_window_to_front,
     load_app_icon,
     register_bundled_khmer_fonts,
     set_windows_app_id,
@@ -70,6 +72,15 @@ def main() -> int:
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
 
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setWindowIcon(load_app_icon())
+
+    # Single-instance guard: if Dub by OP is already open, focus it and exit immediately
+    instance_guard = SingleInstanceGuard(parent=app)
+    if not instance_guard.acquire_or_activate_existing():
+        return 0
+
     paths = StoragePaths.resolve()
     configure_logging(paths.logs)
     _install_crash_handler(paths.logs)
@@ -84,10 +95,6 @@ def main() -> int:
         default_browser=settings.local_web_browser,
     )
     local_server.start()
-
-    app = QApplication(sys.argv)
-    app.setApplicationName(APP_NAME)
-    app.setWindowIcon(load_app_icon())
 
     # Register bundled Khmer TTF fonts & Segoe UI substitutions before creating UI
     register_bundled_khmer_fonts()
@@ -104,11 +111,13 @@ def main() -> int:
         key_pool=key_pool,
         local_server=local_server,
     )
+    instance_guard.activationRequested.connect(lambda: bring_window_to_front(window))
     window.show()
     try:
         return app.exec()
     finally:
         local_server.stop()
+        instance_guard.release()
 
 
 if __name__ == "__main__":
