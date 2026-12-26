@@ -9,7 +9,7 @@ import traceback
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import QThread, Qt, QUrl, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -90,7 +90,11 @@ from app.engines.stt_sensevoice import SenseVoiceSTTEngine
 from app.engines.stt_whisper import FasterWhisperSTTEngine
 from app.engines.translator import TranslationEngine
 from app.ui.dubbing_table import DubbingTableWidget
-from app.ui.model_manager_dialog import ModelDownloadCoordinator, ModelManagerDialog
+from app.ui.model_manager_dialog import (
+    ModelDownloadCoordinator,
+    ModelManagerDialog,
+    missing_optional_packages,
+)
 from app.ui.preview_widget import VideoPreviewCanvas
 from app.ui.providers_dialog import ProvidersDialog, WebGeminiAssistDialog
 from app.ui.window_chrome import (
@@ -196,6 +200,7 @@ class MainWindow(FluentWindow):
         )
         self.batch_jobs: List[BatchJob] = []
         self._active_worker: Optional[_StudioWorker] = None
+        self._theme_toast: Optional[InfoBar] = None
 
         # Audio preview player for single TTS clips
         self._audio_out = QAudioOutput(self)
@@ -326,16 +331,37 @@ class MainWindow(FluentWindow):
         super().switchTo(interface)
 
     def _toggle_theme(self) -> None:
+        if self._theme_toast is not None:
+            try:
+                self._theme_toast.hide()
+                self._theme_toast.close()
+                self._theme_toast.deleteLater()
+            except RuntimeError:
+                pass
+            self._theme_toast = None
+
         toggleTheme()
         self._refresh_readiness_badges()
         mode_name = "Dark" if isDarkTheme() else "Light"
-        InfoBar.success(
-            "Theme Switched",
-            f"Switched to {mode_name} mode.",
-            duration=1800,
-            position=InfoBarPosition.TOP_RIGHT,
-            parent=self,
-        )
+
+        def _show_toast() -> None:
+            if self._theme_toast is not None:
+                try:
+                    self._theme_toast.hide()
+                    self._theme_toast.close()
+                    self._theme_toast.deleteLater()
+                except RuntimeError:
+                    pass
+                self._theme_toast = None
+            self._theme_toast = InfoBar.success(
+                "Theme Switched",
+                f"Switched to {mode_name} mode.",
+                duration=1800,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self.stackedWidget,
+            )
+
+        QTimer.singleShot(30, _show_toast)
 
     @staticmethod
     def _wrap_card(widget: QWidget) -> SimpleCardWidget:
@@ -494,9 +520,11 @@ class MainWindow(FluentWindow):
         r_lay.addWidget(StrongBodyLabel("Engine Readiness", readiness_card))
         self.lbl_ready_sep = CaptionLabel("", readiness_card)
         self.lbl_ready_stt = CaptionLabel("", readiness_card)
+        self.lbl_ready_gen = CaptionLabel("", readiness_card)
         self.lbl_ready_tr = CaptionLabel("", readiness_card)
         r_lay.addWidget(self.lbl_ready_sep)
         r_lay.addWidget(self.lbl_ready_stt)
+        r_lay.addWidget(self.lbl_ready_gen)
         r_lay.addWidget(self.lbl_ready_tr)
         lay.addWidget(readiness_card)
 
@@ -1418,52 +1446,121 @@ class MainWindow(FluentWindow):
         box.yesButton.setText("OK")
         box.exec()
 
+    def _is_model_usable(self, model_id: str) -> tuple[bool, str]:
+        """Return (usable, hint) checking download state, disk installation, and optional runtime packages."""
+        if hasattr(self, "model_downloads") and self.model_downloads.is_downloading(model_id):
+            return False, "Downloading..."
+        if not self.model_manager.is_installed(model_id):
+            return False, "Install in Models"
+        spec = self.model_manager.get_spec(model_id)
+        if spec is not None:
+            missing_pkgs = missing_optional_packages(spec)
+            if missing_pkgs:
+                return False, f"Needs {' + '.join(missing_pkgs)}"
+        return True, "Ready"
+
+    def _is_provider_configured(self, prov: Optional[str] = None) -> tuple[bool, str]:
+        """Return (ready, hint) for the active translation provider."""
+        p = (prov or self.settings.active_translation_provider or "gemini").strip().lower()
+        if p == "google_translate":
+            return True, "Ready"
+        if p == "web_gemini":
+            return True, "Copy/Paste"
+        if p == "local_web_api":
+            if self.local_server is None:
+                return False, "Server offline"
+            active = self.local_server.active_slot_count()
+            healthy = self.local_server.healthy_slot_count()
+            if active <= 0:
+                return False, "Login Web Slot"
+            if healthy <= 0:
+                return False, "Re-Login Web Slot"
+            return True, f"Ready ({healthy} slot{'s' if healthy != 1 else ''})"
+        if p == "offline_qwen3":
+            return self._is_model_usable("qwen3-4b-gguf")
+        if len(self.key_pool.store.get_keys(p)) > 0:
+            return True, "Ready"
+        return False, f"Add {p.capitalize()} key"
+
     def _refresh_readiness_badges(self) -> None:
         if not hasattr(self, "lbl_ready_sep"):
             return
-        sep_ok = self.model_manager.is_installed(self.settings.active_separator_model)
-        stt_ok = self.model_manager.is_installed(self.settings.active_stt_model)
-        prov = self.settings.active_translation_provider
-        tr_hint = f"Add {prov.capitalize()} key"
-        if prov == "google_translate":
-            tr_ok = True
-        elif prov == "web_gemini":
-            tr_ok = True
-        elif prov == "local_web_api":
-            active_slots = self.local_server.active_slot_count() if self.local_server else 0
-            tr_ok = active_slots > 0
-            tr_hint = "Login Web Slot"
-        elif prov == "offline_qwen3":
-            tr_ok = self.model_manager.is_installed("qwen3-4b-gguf")
-            tr_hint = "Download Qwen3"
-        else:
-            tr_ok = len(self.key_pool.store.get_keys(prov)) > 0
+        sep_ok, sep_hint = self._is_model_usable(self.settings.active_separator_model)
+        stt_ok, stt_hint = self._is_model_usable(self.settings.active_stt_model)
+        gen_ok, gen_hint = self._is_model_usable(self.settings.active_gender_model)
+        tr_ok, tr_hint = self._is_provider_configured()
 
-        self.lbl_ready_sep.setText("● Vocals: Ready" if sep_ok else "○ Vocals: Download in Models")
-        self.lbl_ready_stt.setText("● STT: Ready" if stt_ok else "○ STT: Download in Models")
-        self.lbl_ready_tr.setText("● Translate: Ready" if tr_ok else f"○ Translate: {tr_hint}")
+        self.lbl_ready_sep.setText("● Vocals: Ready" if sep_ok else f"○ Vocals: {sep_hint}")
+        self.lbl_ready_stt.setText("● STT: Ready" if stt_ok else f"○ STT: {stt_hint}")
+        if hasattr(self, "lbl_ready_gen"):
+            self.lbl_ready_gen.setText("● Gender: Ready" if gen_ok else f"○ Gender: {gen_hint}")
+        self.lbl_ready_tr.setText(f"● Translate: {tr_hint}" if tr_ok else f"○ Translate: {tr_hint}")
 
     def _ensure_model_ready(self, model_id: str, step_num: int, feature_name: str) -> bool:
-        """Proactively guide users to download a missing AI model instead of throwing a raw traceback."""
+        """Proactively guide users to install a missing AI model or fix missing optional packages."""
+        spec = self.model_manager.get_spec(model_id)
+        model_label = spec.name if spec else model_id
+
+        # Case 1: Download already running in the background
+        if hasattr(self, "model_downloads") and self.model_downloads.is_downloading(model_id):
+            prog = self.model_downloads.latest_progress(model_id)
+            pct_txt = f" ({prog.percent}%)" if prog is not None else ""
+            InfoBar.warning(
+                "Model Downloading",
+                f"{model_label} is still downloading in the background{pct_txt}. Wait for completion before running {feature_name}.",
+                duration=3500,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self,
+            )
+            return False
+
+        # Case 2: Optional runtime package (e.g. torch + demucs / transformers / llama_cpp) missing
+        if spec is not None:
+            missing_pkgs = missing_optional_packages(spec)
+            if missing_pkgs:
+                req_txt = " + ".join(missing_pkgs)
+                box = MessageBox(
+                    f"{APP_NAME} — Optional Runtime Missing",
+                    f"{model_label} requires optional package(s) ({req_txt}) which are not installed in this build.\n\n"
+                    f"Open Model Manager and click 'Set Active' on the ★ Recommended ONNX model for {feature_name}.",
+                    self,
+                )
+                box.yesButton.setText("Open Models")
+                box.cancelButton.setText("Cancel")
+                if box.exec():
+                    self._open_model_manager(initial_step=step_num)
+                    # Re-check the currently active model for that category in case user switched to ONNX
+                    active_id = (
+                        self.settings.active_stt_model
+                        if spec.category == "stt"
+                        else self.settings.active_separator_model
+                        if spec.category == "separator"
+                        else self.settings.active_gender_model
+                        if spec.category == "gender"
+                        else model_id
+                    )
+                    usable, _ = self._is_model_usable(active_id)
+                    return usable
+                return False
+
+        # Case 3: Weights already installed and usable
         if self.model_manager.is_installed(model_id):
             return True
 
-        spec = self.model_manager.get_spec(model_id)
-        model_label = spec.name if spec else model_id
+        # Case 4: Model not installed yet -> guide user to install in Model Manager
         size_hint = f" (~{spec.size_mb} MB)" if spec else ""
-
         box = MessageBox(
-            f"{APP_NAME} — Setup Required",
-            f"{model_label}{size_hint} is required for {feature_name}.\n\n"
-            "This model is downloaded on demand so the base installer stays lightweight. "
-            "Click 'Download Now' to install it automatically — progress runs in the background and is resumable anytime.",
+            f"{APP_NAME} — Model Not Installed",
+            f"{model_label}{size_hint} is required for {feature_name} and is not installed yet.\n\n"
+            "Click 'Install Now' to open Model Manager and download it automatically (downloads continue in the background and resume if paused).",
             self,
         )
-        box.yesButton.setText("Download Now")
+        box.yesButton.setText("Install Now")
         box.cancelButton.setText("Cancel")
         if box.exec():
             self._open_model_manager(initial_step=step_num, auto_download_model_id=model_id)
-            return self.model_manager.is_installed(model_id)
+            usable, _ = self._is_model_usable(model_id)
+            return usable
         return False
 
     def _resolve_translation_params(self, prov: str) -> tuple[str, str]:
@@ -1479,43 +1576,51 @@ class MainWindow(FluentWindow):
         prov = self.settings.active_translation_provider
         if prov in ("google_translate", "web_gemini"):
             return True
+
         if prov == "local_web_api":
             if self.local_server is not None and not self.local_server.is_running:
                 self.local_server.start()
-            if self.local_server is not None and self.local_server.active_slot_count() > 0:
+            ready, hint = self._is_provider_configured("local_web_api")
+            if ready:
                 return True
-            box = MessageBox(
-                f"{APP_NAME} — Web Account Required",
-                "No active account slot is logged into the Local Web API Server.\n\n"
-                "Open Providers → Web Accounts (15) to log into at least one isolated slot (gemini_acc_0..gemini_acc_14).",
-                self,
-            )
+            if self.local_server is not None and self.local_server.active_slot_count() > 0:
+                msg = (
+                    "Your Local Web API account session expired or is unavailable.\n\n"
+                    "Open Providers → Web Accounts (15) and click 'Re-Login' on an active slot."
+                )
+            else:
+                msg = (
+                    "No account slot is logged into the Local Web API Server yet.\n\n"
+                    "Open Providers → Web Accounts (15) to log into at least one slot (gemini_acc_0..gemini_acc_14)."
+                )
+            box = MessageBox(f"{APP_NAME} — Account Setup Required", msg, self)
             box.yesButton.setText("Open Web Accounts")
             box.cancelButton.setText("Cancel")
             if box.exec():
                 self._open_providers_dialog(initial_page=1)
-                return self.local_server is not None and self.local_server.active_slot_count() > 0
+                ok_now, _ = self._is_provider_configured()
+                return ok_now
             return False
+
         if prov == "offline_qwen3":
             return self._ensure_model_ready("qwen3-4b-gguf", step_num=3, feature_name="Offline Translation")
+
         if self.key_pool.store.get_keys(prov):
             return True
 
         box = MessageBox(
             f"{APP_NAME} — API Key Required",
-            f"No API key is configured for {prov.upper()}.\n\n"
-            "Add one or more API keys in Providers (saved securely in Windows Credential Manager), "
+            f"No API key is set up for {prov.upper()}.\n\n"
+            "Click 'Set Up Key' to add an API key in Providers (stored securely in Windows Credential Manager), "
             "or switch to Local Web Gemini / Google Translate.",
             self,
         )
-        box.yesButton.setText("Open Providers")
+        box.yesButton.setText("Set Up Key")
         box.cancelButton.setText("Cancel")
         if box.exec():
-            self._open_providers_dialog()
-            new_prov = self.settings.active_translation_provider
-            if new_prov == "local_web_api":
-                return self.local_server is not None and self.local_server.active_slot_count() > 0
-            return new_prov == "google_translate" or len(self.key_pool.store.get_keys(new_prov)) > 0
+            self._open_providers_dialog(initial_page=0)
+            ok_now, _ = self._is_provider_configured()
+            return ok_now
         return False
 
     # ------------------------------------------------------------------ Pipeline Steps
@@ -1526,6 +1631,7 @@ class MainWindow(FluentWindow):
         model_id = self.settings.active_separator_model
         if not self._ensure_model_ready(model_id, step_num=2, feature_name="Vocal / BGM Separation"):
             return
+        model_id = self.settings.active_separator_model
 
         ws = self.project_store.project_workspace(self.project.id)
         model_dir = self.model_manager.model_dir(model_id)
@@ -1555,13 +1661,20 @@ class MainWindow(FluentWindow):
         if not self._ensure_model_ready(stt_model, step_num=1, feature_name="Speech-to-Text Transcription"):
             return
 
+        voice_mode = self._current_voice_mode()
+        auto_gender = self.chk_auto_gender.isChecked()
+        if voice_mode == "dual" and auto_gender:
+            if not self._ensure_model_ready(
+                self.settings.active_gender_model, step_num=2, feature_name="Voice Gender Detection"
+            ):
+                return
+
+        stt_model = self.settings.active_stt_model
         speech_audio = self.project.active_speech_audio()
         stt_dir = self.model_manager.model_dir(stt_model)
         gender_model = self.settings.active_gender_model
         gender_dir = self.model_manager.model_dir(gender_model)
         src_lang = self.cmb_src_lang.currentText()
-        voice_mode = self._current_voice_mode()
-        auto_gender = self.chk_auto_gender.isChecked()
         male_v, female_v = self._resolved_voices()
 
         def _work(cb):
@@ -1605,6 +1718,10 @@ class MainWindow(FluentWindow):
     def _run_auto_detect_gender(self) -> None:
         if not self.project.segments or not self.project.active_speech_audio():
             self._show_friendly_error("No Segments Yet", "Transcribe the video first to run Male/Female detection.")
+            return
+        if not self._ensure_model_ready(
+            self.settings.active_gender_model, step_num=2, feature_name="Voice Gender Detection"
+        ):
             return
         speech_audio = self.project.active_speech_audio()
         gender_model = self.settings.active_gender_model
@@ -1705,11 +1822,18 @@ class MainWindow(FluentWindow):
         do_sep = self.chk_sep.isChecked()
         sep_model = self.settings.active_separator_model
         stt_model = self.settings.active_stt_model
+        voice_mode = self._current_voice_mode()
+        auto_gender = self.chk_auto_gender.isChecked()
 
         if do_sep and not self._ensure_model_ready(sep_model, step_num=2, feature_name="Vocal / BGM Separation"):
             return
         if not self._ensure_model_ready(stt_model, step_num=1, feature_name="Speech-to-Text Transcription"):
             return
+        if voice_mode == "dual" and auto_gender:
+            if not self._ensure_model_ready(
+                self.settings.active_gender_model, step_num=2, feature_name="Voice Gender Detection"
+            ):
+                return
         if self.settings.active_translation_provider == "web_gemini":
             self._show_friendly_error(
                 "Web Gemini Chat Mode",
@@ -1719,6 +1843,8 @@ class MainWindow(FluentWindow):
         if not self._ensure_provider_ready():
             return
 
+        sep_model = self.settings.active_separator_model
+        stt_model = self.settings.active_stt_model
         ws = self.project_store.project_workspace(self.project.id)
         sep_dir = self.model_manager.model_dir(sep_model)
         stt_dir = self.model_manager.model_dir(stt_model)
@@ -1726,8 +1852,6 @@ class MainWindow(FluentWindow):
         gender_dir = self.model_manager.model_dir(gender_model)
         src_lang = self.cmb_src_lang.currentText()
         target_lang = str(self.cmb_tgt_lang.currentData() or "km")
-        voice_mode = self._current_voice_mode()
-        auto_gender = self.chk_auto_gender.isChecked()
         male_v, female_v = self._resolved_voices()
         prov = self.settings.active_translation_provider
         tr_model, tr_base_url = self._resolve_translation_params(prov)
@@ -1966,7 +2090,23 @@ class MainWindow(FluentWindow):
         if not self.batch_jobs:
             self._show_friendly_error("Empty Queue", "Add one or more videos to the Batch Queue first.")
             return
+        if self.chk_sep.isChecked():
+            if not self._ensure_model_ready(
+                self.settings.active_separator_model, step_num=2, feature_name="Batch Vocal / BGM Separation"
+            ):
+                return
         if not self._ensure_model_ready(self.settings.active_stt_model, step_num=1, feature_name="Batch Speech-to-Text"):
+            return
+        if self._current_voice_mode() == "dual":
+            if not self._ensure_model_ready(
+                self.settings.active_gender_model, step_num=2, feature_name="Batch Voice Gender Detection"
+            ):
+                return
+        if self.settings.active_translation_provider == "web_gemini":
+            self._show_friendly_error(
+                "Manual Provider Selected",
+                "Batch Queue requires an automated translation provider. Open Providers and select Local Web Gemini, Gemini API, OpenAI, or Google Translate.",
+            )
             return
         if not self._ensure_provider_ready():
             return
