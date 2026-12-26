@@ -4,14 +4,17 @@
 param(
     [string]$PythonExe = ".\.venv\Scripts\python.exe",
     [string]$Version = "1.0.0",
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [switch]$FullPyTorch
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
-Write-Host "=== Building Dub by OP v$Version (ONNX-First Lite Windows x64) ===" -ForegroundColor Cyan
+$EditionTag = if ($FullPyTorch) { "full" } else { "lite" }
+$EditionLabel = if ($FullPyTorch) { "Full PyTorch Windows x64" } else { "ONNX-First Lite Windows x64" }
+Write-Host "=== Building Dub by OP v$Version ($EditionLabel) ===" -ForegroundColor Cyan
 
 if (-not (Test-Path $PythonExe)) {
     throw "Python executable not found at $PythonExe. Create .venv with Python 3.12 first."
@@ -37,11 +40,17 @@ if ($FfprobeBin -and (Test-Path $FfprobeBin)) {
 if (Test-Path "build") { Remove-Item -Recurse -Force "build" }
 if (Test-Path "dist\Dub by OP") { Remove-Item -Recurse -Force "dist\Dub by OP" }
 
-# Exclude heavy optional packages so base installer stays ~130-180 MB (downloaded on-demand in Model Manager)
-$Excludes = @(
-    "torch", "torchvision", "torchaudio", "transformers", "demucs", "llama_cpp",
-    "scipy", "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
-)
+# Exclude heavy optional packages in Lite mode; keep PyTorch/Demucs/Transformers when -FullPyTorch is set
+if ($FullPyTorch) {
+    $Excludes = @(
+        "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
+    )
+} else {
+    $Excludes = @(
+        "torch", "torchvision", "torchaudio", "transformers", "demucs", "llama_cpp",
+        "scipy", "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
+    )
+}
 $ExcludeArgs = @()
 foreach ($ex in $Excludes) {
     $ExcludeArgs += @("--exclude-module", $ex)
@@ -98,7 +107,7 @@ AppPublisher=OP Studio
 DefaultDirName={autopf}\Dub by OP
 DefaultGroupName=Dub by OP
 OutputDir=$RepoRoot\dist
-OutputBaseFilename=DubByOP-Setup-$Version-win64-lite
+OutputBaseFilename=DubByOP-Setup-$Version-win64-$EditionTag
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible

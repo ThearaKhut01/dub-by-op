@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import threading
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtWidgets import (
@@ -25,6 +26,27 @@ from PySide6.QtWidgets import (
 
 from app.core.config import AppSettings, HardwareProfile
 from app.core.model_manager import DownloadProgress, ModelManager, ModelSpec
+
+
+def missing_optional_packages(spec: ModelSpec) -> List[str]:
+    """Check whether optional runtime packages required by `spec` are installed (fast find_spec check)."""
+    req = (spec.requires_optional_pkg or "").strip()
+    if not req:
+        return []
+    pkg_map = {
+        "demucs": ("torch", "demucs"),
+        "transformers": ("torch", "transformers"),
+        "llama_cpp": ("llama_cpp",),
+    }
+    needed = pkg_map.get(req, (req,))
+    missing: List[str] = []
+    for pkg in needed:
+        try:
+            if importlib.util.find_spec(pkg) is None:
+                missing.append(pkg)
+        except Exception:
+            missing.append(pkg)
+    return missing
 
 
 class _ModelDownloadThread(QThread):
@@ -423,6 +445,7 @@ class ModelManagerDialog(QDialog):
             installed = self.manager.is_installed(spec.id)
             active = self._is_active_model(spec)
             downloading = self.coordinator.is_downloading(spec.id)
+            missing_pkgs = missing_optional_packages(spec)
 
             lbl_status: QLabel = widgets["status"]  # type: ignore
             bar: QProgressBar = widgets["bar"]  # type: ignore
@@ -450,12 +473,19 @@ class ModelManagerDialog(QDialog):
             elif installed:
                 bar.setVisible(False)
                 size_mb = self.manager.installed_size_bytes(spec.id) / (1024 * 1024)
-                lbl_status.setText(f"{'ACTIVE • ' if active else ''}Installed ({size_mb:.1f} MB)")
-                lbl_status.setStyleSheet(
-                    "color: #34D399; font-weight: 700; font-size: 11px; border: none;"
-                    if active
-                    else "color: #60A5FA; font-size: 11px; border: none;"
-                )
+                if missing_pkgs:
+                    req_txt = " + ".join(missing_pkgs)
+                    lbl_status.setText(
+                        f"{'ACTIVE • ' if active else ''}Installed ({size_mb:.1f} MB) • Requires {req_txt}"
+                    )
+                    lbl_status.setStyleSheet("color: #FBBF24; font-size: 11px; border: none;")
+                else:
+                    lbl_status.setText(f"{'ACTIVE • ' if active else ''}Installed ({size_mb:.1f} MB)")
+                    lbl_status.setStyleSheet(
+                        "color: #34D399; font-weight: 700; font-size: 11px; border: none;"
+                        if active
+                        else "color: #60A5FA; font-size: 11px; border: none;"
+                    )
                 btn_dl.setText("Re-verify")
                 btn_active.setVisible(spec.category != "cuda_pack")
                 btn_active.setEnabled(not active)
@@ -463,8 +493,13 @@ class ModelManagerDialog(QDialog):
                 btn_del.setEnabled(True)
             else:
                 bar.setVisible(False)
-                lbl_status.setText("Not downloaded")
-                lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
+                if missing_pkgs:
+                    req_txt = " + ".join(missing_pkgs)
+                    lbl_status.setText(f"Optional • Requires {req_txt} (not in Lite build)")
+                    lbl_status.setStyleSheet("color: #FBBF24; font-size: 11px; border: none;")
+                else:
+                    lbl_status.setText("Not downloaded")
+                    lbl_status.setStyleSheet("color: #94A3B8; font-size: 11px; border: none;")
                 btn_dl.setText("Download")
                 btn_active.setVisible(spec.category != "cuda_pack")
                 btn_active.setEnabled(False)
@@ -493,6 +528,20 @@ class ModelManagerDialog(QDialog):
         spec = self.manager.get_spec(model_id)
         if spec is None:
             return
+        missing_pkgs = missing_optional_packages(spec)
+        if missing_pkgs:
+            req_txt = ", ".join(missing_pkgs)
+            ans = QMessageBox.question(
+                self,
+                "Optional Runtime Not Installed",
+                f"{spec.name} requires optional package(s): {req_txt}, which are not installed in this ONNX-First Lite build.\n\n"
+                "Recommended: use the ★ Recommended ONNX model instead.\n\n"
+                "Download the model weights anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
         ok_space, free_mb = self.manager.check_disk_space(spec.size_mb)
         if not ok_space:
             QMessageBox.warning(
@@ -562,6 +611,18 @@ class ModelManagerDialog(QDialog):
         super().closeEvent(event)
 
     def _set_active(self, model_id: str) -> None:
+        spec = self.manager.get_spec(model_id)
+        if spec is not None:
+            missing_pkgs = missing_optional_packages(spec)
+            if missing_pkgs:
+                req_txt = " + ".join(missing_pkgs)
+                QMessageBox.warning(
+                    self,
+                    "Optional Package Required",
+                    f"{spec.name} cannot be activated because optional package(s) ({req_txt}) are not installed in this Lite build.\n\n"
+                    "Please click 'Set Active' on the ★ Recommended ONNX model instead, or run the Full PyTorch build.",
+                )
+                return
         self.manager.select_active_model(model_id)
         self._refresh_all_cards()
         self.modelsUpdated.emit()
