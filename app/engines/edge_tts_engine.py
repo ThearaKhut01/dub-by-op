@@ -36,6 +36,7 @@ WSS_BASE_URL = (
 WIN_EPOCH_OFFSET = 11644473600
 
 try:
+    from edge_tts.communicate import SSL_CTX as _EDGE_SSL_CTX  # type: ignore
     from edge_tts.constants import (  # type: ignore
         SEC_MS_GEC_VERSION as _EDGE_GEC_VERSION,
         WSS_HEADERS as _EDGE_WSS_HEADERS,
@@ -48,6 +49,7 @@ try:
 except Exception:
     _EDGE_DRM = None
     _EDGE_WSS_HEADERS = None
+    _EDGE_SSL_CTX = None
 
 # Rule §3.5: Silence trim filter applied before caching clips
 SILENCE_TRIM_FILTER = (
@@ -380,12 +382,38 @@ class DirectEdgeTTSClient:
                 if attempt < retries:
                     await asyncio.sleep(0.6 * attempt)
 
+        # Final fallback via official edge_tts.Communicate preserving StrictVoiceLock & Khmer +0% prosody
+        try:
+            import edge_tts  # type: ignore
+
+            comm = edge_tts.Communicate(
+                text=text,
+                voice=lock.voice_id,
+                rate="+0%",
+                pitch="+0Hz",
+                volume="+0%",
+            )
+            fallback_audio = bytearray()
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    fallback_audio.extend(chunk["data"])
+            if len(fallback_audio) > 100:
+                logger.info(
+                    "Recovered %s (%s) via edge_tts.Communicate fallback (%d bytes).",
+                    lock.segment_id,
+                    lock.voice_id,
+                    len(fallback_audio),
+                )
+                return bytes(fallback_audio)
+        except Exception as fb_exc:
+            last_err = fb_exc
+
         raise RuntimeError(f"Edge TTS failed after {retries} retries for locked voice {lock.voice_id}: {last_err}")
 
     async def _ws_request(self, ssml: str) -> bytes:
         req_id = uuid.uuid4().hex
         gec = generate_sec_ms_gec(self._clock_skew_sec)
-        url = f"{WSS_BASE_URL}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={SEC_MS_GEC_VERSION}&ConnectionId={req_id}"
+        url = f"{WSS_BASE_URL}&ConnectionId={req_id}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={SEC_MS_GEC_VERSION}"
         if _EDGE_WSS_HEADERS is not None and _EDGE_DRM is not None:
             headers = _EDGE_DRM.headers_with_muid(_EDGE_WSS_HEADERS)
         else:
@@ -404,16 +432,19 @@ class DirectEdgeTTSClient:
         saw_turn_end = False
         audio_chunks: List[bytes] = []
         timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
+        ws_kwargs: Dict[str, object] = {"compress": 15, "headers": headers}
+        if _EDGE_SSL_CTX is not None:
+            ws_kwargs["ssl"] = _EDGE_SSL_CTX
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.ws_connect(url, headers=headers) as ws:
+        async with aiohttp.ClientSession(trust_env=True, timeout=timeout) as session:
+            async with session.ws_connect(url, **ws_kwargs) as ws:
                 ts = self._rfc1123_now()
                 config_msg = (
                     f"X-Timestamp:{ts}\r\n"
                     "Content-Type:application/json; charset=utf-8\r\n"
                     "Path:speech.config\r\n\r\n"
                     '{"context":{"synthesis":{"audio":{"metadataoptions":'
-                    '{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},'
+                    '{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"false"},'
                     '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}\r\n'
                 )
                 await ws.send_str(config_msg)
