@@ -152,6 +152,12 @@ def _install_crash_handler(logs_dir: Path) -> None:
 
 
 def main() -> int:
+    try:
+        import av  # type: ignore
+
+        av.logging.set_level(av.logging.FATAL)
+    except Exception:
+        pass
     set_windows_app_id()
     paths = StoragePaths.resolve()
     configure_logging(paths.logs)
