@@ -1,0 +1,378 @@
+# app/engines/translator.py
+"""Multi-provider AI translation (Gemini, OpenAI, Custom OpenAI, Google Translate, Optional Offline Qwen3 4B GGUF)
+with multi-key HTTP failover, cooldown tracking, and Khmer mixed-script leak verification."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from app.core.config import GLOBAL_MEMORY_REGISTRY, is_cuda_runtime_error
+from app.core.key_store import FAILOVER_STATUS_CODES, KeyPoolManager
+from app.core.models import DubSegment
+
+logger = logging.getLogger("dub_by_op.translator")
+
+# Rule §3.4: Thai (\u0E00-\u0E7F) and CJK (\u3040-\u30FF Hiragana/Katakana, \u3400-\u4DBF Ext-A, \u4E00-\u9FFF Unified)
+THAI_PATTERN = re.compile(r"[\u0E00-\u0E7F]")
+CJK_PATTERN = re.compile(r"[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF]")
+KHMER_LEAK_PATTERN = re.compile(r"[\u0E00-\u0E7F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF]")
+
+
+def verify_khmer_script_clean(text: str) -> Tuple[bool, List[str]]:
+    """Rule §3.4: Verify translated Khmer text contains NO leaked Thai or CJK characters."""
+    leaked = KHMER_LEAK_PATTERN.findall(text or "")
+    if leaked:
+        unique_leaked = list(dict.fromkeys(leaked))
+        return False, unique_leaked
+    return True, []
+
+
+class ProviderHTTPError(RuntimeError):
+    def __init__(self, status_code: int, message: str, retry_after: Optional[float] = None) -> None:
+        super().__init__(f"HTTP {status_code}: {message}")
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _http_post_json(
+    url: str,
+    payload: Dict[str, object],
+    headers: Dict[str, str],
+    timeout: float = 45.0,
+) -> Dict[str, object]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return json.loads(body)
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        ra_hdr = exc.headers.get("Retry-After") if exc.headers else None
+        retry_after = float(ra_hdr) if (ra_hdr and ra_hdr.isdigit()) else None
+        raise ProviderHTTPError(exc.code, err_body or str(exc.reason), retry_after=retry_after) from exc
+    except urllib.error.URLError as exc:
+        raise ProviderHTTPError(503, f"Network error: {exc.reason}") from exc
+
+
+def _extract_json_array(raw: str, expected_len: int) -> List[str]:
+    text = (raw or "").strip()
+    # Strip markdown fences if present
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+    start = text.find("[")
+    end = text.rfind("]")
+    if start != -1 and end != -1 and end > start:
+        parsed = json.loads(text[start : end + 1])
+        if isinstance(parsed, list) and len(parsed) == expected_len:
+            return [str(x).strip() for x in parsed]
+    # Line-by-line fallback if model returned numbered lines
+    lines = [re.sub(r"^\s*\d+[\.\)\-:]\s*", "", ln).strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) == expected_len:
+        return lines
+    raise ValueError(f"Expected {expected_len} translated lines, got {len(lines)} from: {text[:160]}")
+
+
+class TranslationEngine:
+    """Translates DubSegments via Gemini, OpenAI, Custom OpenAI, Google Translate, or offline Qwen3 4B GGUF."""
+
+    def __init__(
+        self,
+        key_pool: KeyPoolManager,
+        prefer_gpu: bool = True,
+        request_fn: Optional[Callable[..., Dict[str, object]]] = None,
+    ) -> None:
+        self.key_pool = key_pool
+        self.prefer_gpu = prefer_gpu
+        self._http_post = request_fn or _http_post_json
+        self._llama = None
+        self._llama_path: Optional[Path] = None
+
+    def unload(self) -> None:
+        self._llama = None
+        self._llama_path = None
+
+    def _build_prompt(self, lines: List[str], target_lang: str, strict_retry: bool = False) -> str:
+        lang_label = "natural spoken Khmer (Cambodian, Unicode script \u1780-\u17FF)" if target_lang == "km" else target_lang
+        extra = ""
+        if target_lang == "km":
+            extra = (
+                " CRITICAL: Output ONLY pure Khmer script (and digits/punctuation if needed). "
+                "NEVER output any Thai characters or Chinese/Japanese characters. "
+                "Translate idioms and names phonetically into Khmer."
+            )
+            if strict_retry:
+                extra += " PREVIOUS OUTPUT CONTAINED FORBIDDEN THAI/CJK CHARACTERS. REWRITE IN 100% PURE KHMER ONLY."
+        return (
+            f"Translate each subtitle line into concise, natural dubbing speech in {lang_label}. "
+            f"Keep duration close to the original so it fits video dubbing timing.{extra}\n"
+            f"Return ONLY a JSON array of exactly {len(lines)} strings matching the input order.\n"
+            f"Input JSON:\n{json.dumps(lines, ensure_ascii=False)}"
+        )
+
+    def _call_with_key_failover(
+        self,
+        provider: str,
+        call_fn: Callable[[str], List[str]],
+        explicit_keys: Optional[List[str]] = None,
+    ) -> List[str]:
+        keys = explicit_keys if explicit_keys is not None else self.key_pool.store.get_keys(provider)
+        if not keys:
+            raise RuntimeError(f"No API keys configured for provider '{provider}'. Add keys in Providers dialog.")
+
+        attempts = max(len(keys), 1)
+        last_exc: Optional[BaseException] = None
+
+        for _ in range(attempts):
+            key = self.key_pool.acquire_key(provider, explicit_keys=keys)
+            if key is None:
+                wait_s = self.key_pool.next_available_wait(provider, explicit_keys=keys)
+                raise RuntimeError(
+                    f"All {len(keys)} API key(s) for '{provider}' are in cooldown (next available in {int(wait_s)}s)."
+                )
+            try:
+                result = call_fn(key)
+                self.key_pool.report_success(provider, key)
+                return result
+            except ProviderHTTPError as exc:
+                last_exc = exc
+                if exc.status_code in FAILOVER_STATUS_CODES:
+                    self.key_pool.report_failure(
+                        provider, key, exc.status_code, str(exc), retry_after=exc.retry_after
+                    )
+                    logger.warning("Key failover on %s after HTTP %d", provider, exc.status_code)
+                    continue
+                raise
+
+        raise RuntimeError(f"All API keys failed for '{provider}': {last_exc}")
+
+    def _translate_gemini(
+        self,
+        lines: List[str],
+        target_lang: str,
+        model: str = "gemini-2.5-flash",
+        strict_retry: bool = False,
+        explicit_keys: Optional[List[str]] = None,
+    ) -> List[str]:
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+
+        def _invoke(api_key: str) -> List[str]:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
+            )
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.2},
+            }
+            resp = self._http_post(url, payload, {"Content-Type": "application/json"})
+            candidates = resp.get("candidates") or []
+            if not candidates:
+                raise ValueError(f"Gemini returned empty candidates: {resp}")
+            parts = candidates[0].get("content", {}).get("parts", [])
+            raw_text = "".join(str(p.get("text", "")) for p in parts)
+            return _extract_json_array(raw_text, len(lines))
+
+        return self._call_with_key_failover("gemini", _invoke, explicit_keys=explicit_keys)
+
+    def _translate_openai_compat(
+        self,
+        provider: str,
+        lines: List[str],
+        target_lang: str,
+        base_url: str,
+        model: str,
+        strict_retry: bool = False,
+        explicit_keys: Optional[List[str]] = None,
+    ) -> List[str]:
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        endpoint = base_url.rstrip("/") + "/chat/completions"
+
+        def _invoke(api_key: str) -> List[str]:
+            payload = {
+                "model": model,
+                "temperature": 0.2,
+                "messages": [
+                    {"role": "system", "content": "You are a professional video dubbing translator. Return valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            }
+            resp = self._http_post(endpoint, payload, headers)
+            choices = resp.get("choices") or []
+            if not choices:
+                raise ValueError(f"{provider} returned empty choices")
+            raw_text = str(choices[0].get("message", {}).get("content", ""))
+            return _extract_json_array(raw_text, len(lines))
+
+        return self._call_with_key_failover(provider, _invoke, explicit_keys=explicit_keys)
+
+    def _translate_google_free(self, lines: List[str], target_lang: str) -> List[str]:
+        """Lightweight Google Translate endpoint requiring zero API keys."""
+        out: List[str] = []
+        for line in lines:
+            q = urllib.parse.quote(line)
+            url = (
+                f"https://translate.googleapis.com/translate_a/single"
+                f"?client=gtx&sl=auto&tl={urllib.parse.quote(target_lang)}&dt=t&q={q}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            translated = "".join(chunk[0] for chunk in (data[0] or []) if chunk and chunk[0])
+            out.append(translated.strip())
+            time.sleep(0.05)
+        return out
+
+    def _translate_offline_qwen(
+        self,
+        lines: List[str],
+        target_lang: str,
+        gguf_path: Path,
+        strict_retry: bool = False,
+    ) -> List[str]:
+        try:
+            from llama_cpp import Llama  # type: ignore
+        except ImportError as exc:
+            raise ImportError(
+                "Offline Qwen3 GGUF translation requires optional package 'llama-cpp-python'."
+            ) from exc
+
+        if not gguf_path.exists():
+            raise FileNotFoundError(f"Offline Qwen3 GGUF model not found at {gguf_path}")
+
+        if self._llama is None or self._llama_path != gguf_path:
+            n_gpu_layers = -1 if self.prefer_gpu else 0
+            try:
+                self._llama = Llama(
+                    model_path=str(gguf_path),
+                    n_ctx=4096,
+                    n_gpu_layers=n_gpu_layers,
+                    verbose=False,
+                )
+            except Exception as exc:
+                if n_gpu_layers != 0 and is_cuda_runtime_error(exc):
+                    logger.warning("llama-cpp CUDA load failed (%s); falling back to CPU.", exc)
+                    self._llama = Llama(model_path=str(gguf_path), n_ctx=4096, n_gpu_layers=0, verbose=False)
+                else:
+                    raise
+            self._llama_path = gguf_path
+            GLOBAL_MEMORY_REGISTRY.register("translation", gguf_path.name, self.unload)
+
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        resp = self._llama.create_chat_completion(
+            messages=[
+                {"role": "system", "content": "You are a precise dubbing translator. Return ONLY a JSON array."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.15,
+            max_tokens=2048,
+        )
+        raw = resp["choices"][0]["message"]["content"]
+        return _extract_json_array(raw, len(lines))
+
+    def translate_batch(
+        self,
+        lines: List[str],
+        provider: str,
+        target_lang: str = "km",
+        model: str = "gemini-2.5-flash",
+        custom_base_url: str = "https://api.openai.com/v1",
+        offline_gguf_path: Optional[Path] = None,
+        strict_retry: bool = False,
+        explicit_keys: Optional[List[str]] = None,
+    ) -> List[str]:
+        prov = (provider or "gemini").strip().lower()
+        if prov == "gemini":
+            return self._translate_gemini(lines, target_lang, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys)
+        if prov == "openai":
+            return self._translate_openai_compat(
+                "openai", lines, target_lang, "https://api.openai.com/v1", model=model, strict_retry=strict_retry, explicit_keys=explicit_keys
+            )
+        if prov == "custom_openai":
+            return self._translate_openai_compat(
+                "custom_openai", lines, target_lang, custom_base_url, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys
+            )
+        if prov == "google_translate":
+            return self._translate_google_free(lines, target_lang)
+        if prov == "offline_qwen3":
+            if offline_gguf_path is None:
+                raise FileNotFoundError("Offline Qwen3 GGUF model path not configured.")
+            return self._translate_offline_qwen(lines, target_lang, offline_gguf_path, strict_retry=strict_retry)
+        raise ValueError(f"Unsupported translation provider: {provider}")
+
+    def translate_segments(
+        self,
+        segments: List[DubSegment],
+        provider: str = "gemini",
+        target_lang: str = "km",
+        model: str = "gemini-2.5-flash",
+        custom_base_url: str = "https://api.openai.com/v1",
+        offline_gguf_path: Optional[Path] = None,
+        batch_size: int = 12,
+        explicit_keys: Optional[List[str]] = None,
+        progress_cb: Optional[Callable[[int, str], None]] = None,
+    ) -> List[DubSegment]:
+        if not segments:
+            return segments
+
+        total = len(segments)
+        for start in range(0, total, batch_size):
+            batch = segments[start : start + batch_size]
+            src_lines = [s.source_text for s in batch]
+            translated = self.translate_batch(
+                src_lines,
+                provider=provider,
+                target_lang=target_lang,
+                model=model,
+                custom_base_url=custom_base_url,
+                offline_gguf_path=offline_gguf_path,
+                strict_retry=False,
+                explicit_keys=explicit_keys,
+            )
+
+            for seg, out_text in zip(batch, translated):
+                seg.translated_text = out_text
+                seg.leak_warning = ""
+                if target_lang.lower().startswith("km"):
+                    clean, leaked = verify_khmer_script_clean(out_text)
+                    if not clean:
+                        # Auto-retry single leaked line with strict anti-leak prompt
+                        try:
+                            retry_out = self.translate_batch(
+                                [seg.source_text],
+                                provider=provider,
+                                target_lang=target_lang,
+                                model=model,
+                                custom_base_url=custom_base_url,
+                                offline_gguf_path=offline_gguf_path,
+                                strict_retry=True,
+                                explicit_keys=explicit_keys,
+                            )[0]
+                            seg.translated_text = retry_out
+                            clean2, leaked2 = verify_khmer_script_clean(retry_out)
+                            if not clean2:
+                                seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked2[:8])}"
+                        except Exception:
+                            seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked[:8])}"
+
+            if progress_cb:
+                done = min(total, start + len(batch))
+                progress_cb(int(done / total * 100), f"Translated {done}/{total} lines ({provider})...")
+
+        return segments

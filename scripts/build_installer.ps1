@@ -1,0 +1,120 @@
+# scripts/build_installer.ps1
+# Dub by OP — ONNX-First Lite Windows Build (~130-180 MB) via PyInstaller --onedir + Inno Setup / NSIS
+
+param(
+    [string]$PythonExe = ".\.venv\Scripts\python.exe",
+    [string]$Version = "1.0.0",
+    [switch]$SkipInstaller
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+Set-Location $RepoRoot
+
+Write-Host "=== Building Dub by OP v$Version (ONNX-First Lite Windows x64) ===" -ForegroundColor Cyan
+
+if (-not (Test-Path $PythonExe)) {
+    throw "Python executable not found at $PythonExe. Create .venv with Python 3.12 first."
+}
+
+# Ensure PyInstaller is available
+& $PythonExe -m pip install --quiet pyinstaller
+
+# Locate FFmpeg + FFprobe essentials to bundle alongside the app
+$FfmpegBin = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source
+$FfprobeBin = (Get-Command ffprobe.exe -ErrorAction SilentlyContinue).Source
+$AddBinArgs = @()
+if ($FfmpegBin -and (Test-Path $FfmpegBin)) {
+    Write-Host "Bundling ffmpeg: $FfmpegBin" -ForegroundColor Green
+    $AddBinArgs += @("--add-binary", "$FfmpegBin;ffmpeg")
+}
+if ($FfprobeBin -and (Test-Path $FfprobeBin)) {
+    Write-Host "Bundling ffprobe: $FfprobeBin" -ForegroundColor Green
+    $AddBinArgs += @("--add-binary", "$FfprobeBin;ffmpeg")
+}
+
+# Clean previous build outputs
+if (Test-Path "build") { Remove-Item -Recurse -Force "build" }
+if (Test-Path "dist\Dub by OP") { Remove-Item -Recurse -Force "dist\Dub by OP" }
+
+# Exclude heavy optional packages so base installer stays ~130-180 MB (downloaded on-demand in Model Manager)
+$Excludes = @(
+    "torch", "torchvision", "torchaudio", "transformers", "demucs", "llama_cpp",
+    "scipy", "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
+)
+$ExcludeArgs = @()
+foreach ($ex in $Excludes) {
+    $ExcludeArgs += @("--exclude-module", $ex)
+}
+
+$PyInstallerArgs = @(
+    "-m", "PyInstaller",
+    "--noconfirm",
+    "--onedir",
+    "--windowed",
+    "--name", "Dub by OP",
+    "--collect-data", "sherpa_onnx",
+    "--collect-binaries", "sherpa_onnx",
+    "--collect-binaries", "onnxruntime",
+    "--collect-binaries", "ctranslate2",
+    "--collect-data", "faster_whisper",
+    "--hidden-import", "keyring.backends.Windows"
+) + $ExcludeArgs + $AddBinArgs + @("app\main.py")
+
+Write-Host "Running PyInstaller --onedir..." -ForegroundColor Yellow
+& $PythonExe @PyInstallerArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "PyInstaller build failed with exit code $LASTEXITCODE"
+}
+
+$DistDir = Join-Path $RepoRoot "dist\Dub by OP"
+$SizeMB = [math]::Round(((Get-ChildItem -Recurse $DistDir | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
+Write-Host "PyInstaller bundle ready: $DistDir ($SizeMB MB uncompressed)" -ForegroundColor Green
+
+if ($SkipInstaller) {
+    Write-Host "SkipInstaller set — skipping Inno Setup / NSIS step." -ForegroundColor Yellow
+    exit 0
+}
+
+# Generate Inno Setup script (.iss)
+$IssPath = Join-Path $RepoRoot "build\dub_by_op.iss"
+$IssContent = @"
+[Setup]
+AppName=Dub by OP
+AppVersion=$Version
+AppPublisher=OP Studio
+DefaultDirName={autopf}\Dub by OP
+DefaultGroupName=Dub by OP
+OutputDir=$RepoRoot\dist
+OutputBaseFilename=DubByOP-Setup-$Version-win64-lite
+Compression=lzma2/max
+SolidCompression=yes
+ArchitecturesInstallIn64BitMode=x64compatible
+PrivilegesRequired=lowest
+
+[Files]
+Source: "$DistDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\Dub by OP"; Filename: "{app}\Dub by OP.exe"
+Name: "{autodesktop}\Dub by OP"; Filename: "{app}\Dub by OP.exe"
+
+[Run]
+Filename: "{app}\Dub by OP.exe"; Description: "Launch Dub by OP"; Flags: nowait postinstall skipifsilent
+"@
+Set-Content -Path $IssPath -Value $IssContent -Encoding UTF8
+
+$Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+if (-not $Iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+    $Iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+}
+
+if ($Iscc) {
+    Write-Host "Compiling Windows installer with Inno Setup..." -ForegroundColor Cyan
+    & $Iscc.FullName $IssPath
+    if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed!" }
+    Write-Host "Installer created in $RepoRoot\dist" -ForegroundColor Green
+} else {
+    Write-Host "Inno Setup (ISCC.exe) not installed. Generated script at $IssPath." -ForegroundColor Yellow
+    Write-Host "Install Inno Setup 6 and run: ISCC.exe `"$IssPath`"" -ForegroundColor Yellow
+}
