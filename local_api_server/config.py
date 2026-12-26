@@ -31,14 +31,32 @@ GOOGLE_LIST_ACCOUNTS_URL = (
 REQUIRED_AUTH_COOKIES: Tuple[str, ...] = ("__Secure-1PSID",)
 SECONDARY_AUTH_COOKIES: Tuple[str, ...] = ("__Secure-1PSIDTS", "__Secure-1PSIDCC", "SID")
 
-# Default known model header hashes (dynamically overridden if page config provides one)
+# Legacy/deprecated hashes that cause Gemini StreamGenerate to stall or return soft errors
+LEGACY_STALE_MODEL_HASHES = frozenset(
+    {
+        "9d8ca3786ebdfbea",
+        "4af6c7f5da75d65d",
+        "f299729663a2343f",
+        "7ca48d02d802f20a",
+    }
+)
+
+# Model header hashes are dynamically extracted from live bootstrap HTML when present.
+# Leaving friendly names empty lets Gemini route directly to the live default model without stale-hash stalls.
 DEFAULT_MODEL_HASHES: Dict[str, str] = {
-    "default": "9d8ca3786ebdfbea",
-    "gemini-2.5-flash": "9d8ca3786ebdfbea",
-    "gemini-2.5-pro": "4af6c7f5da75d65d",
-    "gemini-2.0-flash": "f299729663a2343f",
-    "gemini-2.0-flash-thinking": "7ca48d02d802f20a",
+    "default": "",
+    "gemini-2.5-flash": "",
+    "gemini-2.5-pro": "",
+    "gemini-2.0-flash": "",
+    "gemini-2.0-flash-thinking": "",
 }
+
+# Fallback/alternate modelHash candidates cycled automatically on non-JSON / malformed payload responses
+DEFAULT_FALLBACK_MODEL_HASHES: Tuple[str, ...] = (
+    "",
+    "56fdd199312815e2",
+    "e051ce1aa80aa576",
+)
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -77,15 +95,21 @@ class ServerConfig:
     storage_dir: Path = field(default_factory=default_storage_root)
     key_file: Optional[Path] = None
     fernet_key: Optional[str] = None
-    request_timeout: float = 90.0
+    request_timeout: float = 45.0
     bootstrap_timeout: float = 30.0
     login_timeout: float = 300.0
     token_ttl_seconds: float = 1800.0
+    post_request_cooldown_seconds: float = 2.0
+    health_check_interval_seconds: float = 180.0
+    idempotency_ttl_seconds: float = 3600.0
+    idempotency_max_entries: int = 2048
+    srt_default_chunk_size: int = 30
     rate_limit_cooldown_seconds: float = 60.0
     auth_error_cooldown_seconds: float = 300.0
     default_browser: str = "auto"
     user_agent: str = DEFAULT_USER_AGENT
     model_hashes: Dict[str, str] = field(default_factory=lambda: dict(DEFAULT_MODEL_HASHES))
+    fallback_model_hashes: Tuple[str, ...] = DEFAULT_FALLBACK_MODEL_HASHES
 
     @property
     def slots_dir(self) -> Path:

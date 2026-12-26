@@ -8,16 +8,17 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from local_api_server.config import MAX_SLOTS, SLOT_ID_SET
+from local_api_server.srt import SRT_DEFAULT_CHUNK_BLOCKS, SRT_MAX_CHUNK_BLOCKS, SRT_MIN_CHUNK_BLOCKS
 
 
 class TranslateRequest(BaseModel):
-    """Payload schema for `POST /v1/translate`."""
+    """Payload schema for `POST /v1/translate` (supports plain text, JSON lists, and SRT subtitles)."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     text: Union[str, List[str]] = Field(
         ...,
-        description="Single text string or non-empty list of strings to translate.",
+        description="Single text string, raw SRT subtitle string, or non-empty list of strings to translate.",
     )
     source_lang: str = Field(
         default="auto",
@@ -31,9 +32,25 @@ class TranslateRequest(BaseModel):
         max_length=64,
         description="Target language code or name (e.g. 'en', 'km', 'Japanese').",
     )
+    format: Literal["auto", "plain", "srt"] = Field(
+        default="auto",
+        description="Input format: 'srt' forces 25-40 block SRT chunking, 'auto' auto-detects SRT.",
+    )
+    srt_chunk_size: int = Field(
+        default=SRT_DEFAULT_CHUNK_BLOCKS,
+        ge=SRT_MIN_CHUNK_BLOCKS,
+        le=SRT_MAX_CHUNK_BLOCKS,
+        description="Number of SRT subtitle blocks per prompt (25 to 40).",
+    )
     model: str = Field(default="gemini-2.5-flash", min_length=1, max_length=128)
     slot_id: Optional[str] = Field(default=None, description="Optional explicit slot (gemini_acc_0..gemini_acc_14).")
     context: Optional[str] = Field(default=None, max_length=4000)
+    request_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Optional idempotency key; duplicate or retried requests return the cached result.",
+    )
 
     @field_validator("text")
     @classmethod
@@ -71,6 +88,10 @@ class TranslateResponse(BaseModel):
     target_lang: str
     model: str
     slot_id: str
+    format: Literal["plain", "srt"] = "plain"
+    chunks_processed: int = 1
+    request_id: Optional[str] = None
+    cached: bool = False
 
 
 class ChatMessage(BaseModel):
@@ -100,6 +121,12 @@ class ChatCompletionsRequest(BaseModel):
     max_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
     stream: bool = False
     slot_id: Optional[str] = Field(default=None, description="Optional explicit slot (gemini_acc_0..gemini_acc_14).")
+    request_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Optional idempotency key; duplicate or retried requests return the cached response.",
+    )
 
     @field_validator("slot_id")
     @classmethod
@@ -138,6 +165,8 @@ class ChatCompletionsResponse(BaseModel):
     choices: List[ChatCompletionChoice]
     usage: ChatUsage
     slot_id: str
+    request_id: Optional[str] = None
+    cached: bool = False
 
 
 class SlotStatusItem(BaseModel):
@@ -146,6 +175,8 @@ class SlotStatusItem(BaseModel):
     active: bool
     healthy: bool
     available: bool
+    busy: bool = False
+    rate_limited: bool = False
     cooldown_remaining_seconds: float
     request_count: int
     error_count: int
@@ -153,6 +184,9 @@ class SlotStatusItem(BaseModel):
     cookie_rotation_count: int
     tokens_ready: bool
     model_hash: Optional[str] = None
+    cookie_health: str = "unknown"
+    last_health_check_at: Optional[float] = None
+    keep_alive_count: int = 0
     last_error: Optional[str] = None
 
 
@@ -165,6 +199,10 @@ class StatusResponse(BaseModel):
     max_slots: int
     active_slots: int
     healthy_slots: int
+    health_check_running: bool = False
+    health_check_cycles: int = 0
+    queue: Dict[str, Any] = Field(default_factory=dict)
+    idempotency: Dict[str, Any] = Field(default_factory=dict)
     slots: List[SlotStatusItem]
 
 

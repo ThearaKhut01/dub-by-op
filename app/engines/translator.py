@@ -360,20 +360,39 @@ class TranslationEngine:
             ],
         }
         headers = {"Content-Type": "application/json"}
-        try:
-            resp = self._http_post(endpoint, payload, headers, timeout=120.0)
-        except ProviderHTTPError as exc:
-            if exc.status_code == 503:
-                raise RuntimeError(
-                    "Local Web API Server has no active logged-in account slots (or is offline). "
-                    "Open Providers → Web Accounts (15) and log into at least one slot (gemini_acc_0..gemini_acc_14)."
-                ) from exc
-            raise
-        choices = resp.get("choices") or []
-        if not choices:
-            raise ValueError(f"Local Web API returned empty choices: {resp}")
-        raw_text = str(choices[0].get("message", {}).get("content", ""))
-        return _extract_json_array(raw_text, len(lines))
+        last_err: Optional[BaseException] = None
+        for attempt in range(3):
+            try:
+                resp = self._http_post(endpoint, payload, headers, timeout=120.0)
+                choices = resp.get("choices") or []
+                if not choices:
+                    raise ValueError(f"Local Web API returned empty choices: {resp}")
+                raw_text = str(choices[0].get("message", {}).get("content", ""))
+                return _extract_json_array(raw_text, len(lines))
+            except ProviderHTTPError as exc:
+                last_err = exc
+                if exc.status_code == 503 and "no active" in str(exc).lower():
+                    raise RuntimeError(
+                        "Local Web API Server has no active logged-in account slots (or is offline). "
+                        "Open Providers → Web Accounts (15) and log into at least one slot (gemini_acc_0..gemini_acc_14)."
+                    ) from exc
+                if exc.status_code in (500, 502, 503, 504) and attempt < 2:
+                    logger.warning(
+                        "Local Web API transient HTTP %d; retrying (%d/3)...",
+                        exc.status_code,
+                        attempt + 1,
+                    )
+                    time.sleep(1.0)
+                    continue
+                raise
+            except ValueError as exc:
+                last_err = exc
+                if attempt < 2:
+                    logger.warning("Local Web API returned unexpected format (%s); retrying (%d/3)...", exc, attempt + 1)
+                    time.sleep(0.5)
+                    continue
+                raise
+        raise RuntimeError(f"Local Web API translation failed after retries: {last_err}") from last_err
 
     def _google_translate_request(self, text: str, target_lang: str) -> str:
         """Send a single POST request across Google Translate free mirrors with automatic 429 failover & backoff."""
