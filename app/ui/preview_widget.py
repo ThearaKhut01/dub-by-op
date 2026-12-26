@@ -19,7 +19,7 @@ from PySide6.QtGui import (
     QPixmap,
     QTransform,
 )
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsBlurEffect,
@@ -368,13 +368,16 @@ class VideoPreviewCanvas(QWidget):
         self._design = DesignConfig()
         self._sample_caption = "សួស្តី! Dub by OP Studio Preview"
 
-        # Audio playback synced with preview play/pause
+        # Native Qt6 real-time video + audio playback (full 30/60 FPS via QVideoSink)
+        self._dragging_slider = False
         self._media_audio = QAudioOutput(self)
+        self._video_sink = QVideoSink(self)
         self._media_player = QMediaPlayer(self)
         self._media_player.setAudioOutput(self._media_audio)
-        self._play_timer = QTimer(self)
-        self._play_timer.setInterval(120)
-        self._play_timer.timeout.connect(self._on_playback_tick)
+        self._media_player.setVideoSink(self._video_sink)
+        self._video_sink.videoFrameChanged.connect(self._on_video_frame)
+        self._media_player.positionChanged.connect(self._on_media_position_changed)
+        self._media_player.playbackStateChanged.connect(self._on_playback_state_changed)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -446,6 +449,7 @@ class VideoPreviewCanvas(QWidget):
         root.addLayout(scrub)
 
         self.btn_play.clicked.connect(self.toggle_play)
+        self.slider.sliderPressed.connect(self._on_slider_pressed)
         self.slider.sliderReleased.connect(self._on_slider_released)
         self.btn_step_back.clicked.connect(lambda: self.seek_relative(-1.0))
         self.btn_step_fwd.clicked.connect(lambda: self.seek_relative(1.0))
@@ -460,7 +464,7 @@ class VideoPreviewCanvas(QWidget):
         self._duration = max(0.0, duration)
         self._media_player.setSource(QUrl.fromLocalFile(str(Path(video_path).resolve())))
         self._media_audio.setVolume(0.9)
-        self.seek_to(min(0.5, duration * 0.1) if duration > 0 else 0.0)
+        self.seek_to(0.0)
         self.apply_design(self._design)
 
     def clear_video(self) -> None:
@@ -486,26 +490,46 @@ class VideoPreviewCanvas(QWidget):
         else:
             self._playing = True
             self.btn_play.setText("⏸")
-            self._media_player.setPosition(int(self._current_ts * 1000))
+            if self._current_ts >= max(0.0, self._duration - 0.1):
+                self._current_ts = 0.0
+                self._media_player.setPosition(0)
+            else:
+                self._media_player.setPosition(int(self._current_ts * 1000))
             self._media_player.play()
-            self._play_timer.start()
 
     def stop_playback(self) -> None:
         self._playing = False
         if hasattr(self, "btn_play"):
             self.btn_play.setText("▶")
-        self._play_timer.stop()
         self._media_player.pause()
 
-    def _on_playback_tick(self) -> None:
-        if not self._playing or self._duration <= 0:
+    def _on_playback_state_changed(self, state) -> None:
+        if state == QMediaPlayer.PlaybackState.StoppedState and self._playing:
+            self._playing = False
+            self.btn_play.setText("▶")
+
+    def _on_video_frame(self, frame: QVideoFrame) -> None:
+        if not frame.isValid():
             return
-        pos_s = self._media_player.position() / 1000.0
-        if pos_s >= self._duration - 0.05:
-            self.stop_playback()
-            self.seek_to(0.0)
+        img = frame.toImage()
+        if img.isNull():
             return
-        self.seek_to(pos_s, sync_player=False)
+        self._current_pixmap = QPixmap.fromImage(img)
+        self._refresh_background_and_video()
+
+    def _on_media_position_changed(self, pos_ms: int) -> None:
+        if self._duration <= 0 or self._dragging_slider:
+            return
+        ts = max(0.0, min(self._duration, pos_ms / 1000.0))
+        self._current_ts = ts
+        self.slider.blockSignals(True)
+        self.slider.setValue(int((ts / self._duration) * 1000))
+        self.slider.blockSignals(False)
+        self.lbl_time.setText(f"{self._fmt(ts)} / {self._fmt(self._duration)}")
+        self.timeScrubbed.emit(ts)
+
+    def _on_slider_pressed(self) -> None:
+        self._dragging_slider = True
 
     def set_sample_caption(self, text: str) -> None:
         self._sample_caption = text or "សួស្តី! Dub by OP Studio Preview"
@@ -527,7 +551,8 @@ class VideoPreviewCanvas(QWidget):
         self.lbl_time.setText(f"{self._fmt(ts)} / {self._fmt(self._duration)}")
         if sync_player and self._video_path:
             self._media_player.setPosition(int(ts * 1000))
-        if self._video_path and Path(self._video_path).exists():
+        # When paused, also decode an exact frame immediately so scrubbing shows crisp visual feedback
+        if not self._playing and self._video_path and Path(self._video_path).exists():
             res = extract_video_frame_rgb(self._video_path, ts)
             if res is not None:
                 rgb, _, _ = res
@@ -536,6 +561,7 @@ class VideoPreviewCanvas(QWidget):
         self.timeScrubbed.emit(ts)
 
     def _on_slider_released(self) -> None:
+        self._dragging_slider = False
         if self._duration <= 0:
             return
         ts = (self.slider.value() / 1000.0) * self._duration
@@ -579,15 +605,24 @@ class VideoPreviewCanvas(QWidget):
             self.bg_rect.setBrush(QBrush(grad))
             self.bg_rect.setPen(Qt.PenStyle.NoPen)
         else:
-            # Blur mode fills full canvas with aspect-fill cover crop (zero black bars)
+            # Blur mode fills full canvas with aspect-fill cover crop (skip when Original fills 100% cleanly for max FPS)
             self.bg_rect.setBrush(QBrush(QColor("#0F172A")))
             self.bg_rect.setPen(Qt.PenStyle.NoPen)
-            if self._current_pixmap is not None:
+            needs_blur_bg = (
+                self._current_pixmap is not None
+                and self.interactive
+                and (
+                    self._design.canvas_preset != "Original"
+                    or self._design.transform.rect.w < 0.99
+                    or self._design.transform.rect.h < 0.99
+                )
+            )
+            if needs_blur_bg and self._current_pixmap is not None:
                 cover = self._current_pixmap.scaled(
                     int(self._canvas_w),
                     int(self._canvas_h),
                     Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.SmoothTransformation,
+                    Qt.TransformationMode.FastTransformation if self._playing else Qt.TransformationMode.SmoothTransformation,
                 )
                 cx = max(0, (cover.width() - int(self._canvas_w)) // 2)
                 cy = max(0, (cover.height() - int(self._canvas_h)) // 2)

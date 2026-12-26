@@ -334,8 +334,15 @@ def extract_video_frame_rgb(video_path: str, timestamp_s: float = 0.0, custom_ff
                     container.seek(target_ts, stream=stream, backward=True, any_frame=False)
                 except Exception:
                     pass
+            last_frame = None
             for frame in container.decode(stream):
-                rgb = frame.to_ndarray(format="rgb24")
+                last_frame = frame
+                if timestamp_s <= 0.05 or frame.time is None or frame.time >= timestamp_s - 0.04:
+                    rgb = frame.to_ndarray(format="rgb24")
+                    h, w, _ = rgb.shape
+                    return np.ascontiguousarray(rgb), w, h
+            if last_frame is not None:
+                rgb = last_frame.to_ndarray(format="rgb24")
                 h, w, _ = rgb.shape
                 return np.ascontiguousarray(rgb), w, h
 
