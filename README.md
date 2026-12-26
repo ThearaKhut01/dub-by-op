@@ -186,5 +186,5 @@ OpenAI-compatible chat endpoint supporting both JSON (`stream: false`) and Serve
 
 ### Build Windows Installer (Optional)
 ```powershell
-.\scripts\build_installer.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1 -Version 1.0.0
 ```
