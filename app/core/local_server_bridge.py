@@ -104,32 +104,33 @@ class LocalServerBridge:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 self._loop = loop
-                app = create_app(config=self.config, slot_manager=self.slot_manager)
-                uv_config = uvicorn.Config(
-                    app=app,
-                    host=self.host,
-                    port=self.port,
-                    log_level="warning",
-                    access_log=False,
-                    loop="asyncio",
-                )
-                server = uvicorn.Server(uv_config)
-                server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
-                self._uvicorn_server = server
-
-                async def _boot() -> None:
-                    serve_task = asyncio.create_task(server.serve())
-                    deadline = time.monotonic() + wait_timeout
-                    while not server.started and not serve_task.done() and time.monotonic() < deadline:
-                        await asyncio.sleep(0.05)
-                    ready_event.set()
-                    await serve_task
-
                 try:
+                    app = create_app(config=self.config, slot_manager=self.slot_manager)
+                    uv_config = uvicorn.Config(
+                        app=app,
+                        host=self.host,
+                        port=self.port,
+                        log_level="warning",
+                        log_config=None,
+                        access_log=False,
+                        loop="asyncio",
+                    )
+                    server = uvicorn.Server(uv_config)
+                    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+                    self._uvicorn_server = server
+
+                    async def _boot() -> None:
+                        serve_task = asyncio.create_task(server.serve())
+                        deadline = time.monotonic() + wait_timeout
+                        while not server.started and not serve_task.done() and time.monotonic() < deadline:
+                            await asyncio.sleep(0.05)
+                        ready_event.set()
+                        await serve_task
+
                     loop.run_until_complete(_boot())
                 except Exception as exc:
                     self._last_error = str(exc)
-                    logger.warning("Embedded local API server stopped with error: %s", exc)
+                    logger.warning("Embedded local API server stopped with error: %s", exc, exc_info=True)
                     ready_event.set()
                 finally:
                     try:

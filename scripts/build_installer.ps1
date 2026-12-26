@@ -1,5 +1,5 @@
 # scripts/build_installer.ps1
-# Dub by OP — ONNX-First Lite Windows Build (~130-180 MB) via PyInstaller --onedir + Inno Setup / NSIS
+# Dub by OP -- ONNX-First Lite Windows Build via PyInstaller --onedir + Inno Setup / NSIS
 
 param(
     [string]$PythonExe = ".\.venv\Scripts\python.exe",
@@ -60,7 +60,17 @@ $PyInstallerArgs = @(
     "--collect-binaries", "onnxruntime",
     "--collect-binaries", "ctranslate2",
     "--collect-data", "faster_whisper",
-    "--hidden-import", "keyring.backends.Windows"
+    "--collect-data", "certifi",
+    "--collect-all", "playwright",
+    "--collect-submodules", "local_api_server",
+    "--collect-submodules", "uvicorn",
+    "--collect-submodules", "h2",
+    "--collect-submodules", "cryptography",
+    "--hidden-import", "keyring.backends.Windows",
+    "--hidden-import", "edge_tts",
+    "--hidden-import", "pydantic",
+    "--hidden-import", "fastapi",
+    "--hidden-import", "httpx"
 ) + $ExcludeArgs + $AddBinArgs + @("app\main.py")
 
 Write-Host "Running PyInstaller --onedir..." -ForegroundColor Yellow
@@ -74,7 +84,7 @@ $SizeMB = [math]::Round(((Get-ChildItem -Recurse $DistDir | Measure-Object -Prop
 Write-Host "PyInstaller bundle ready: $DistDir ($SizeMB MB uncompressed)" -ForegroundColor Green
 
 if ($SkipInstaller) {
-    Write-Host "SkipInstaller set — skipping Inno Setup / NSIS step." -ForegroundColor Yellow
+    Write-Host "SkipInstaller set -- skipping Inno Setup / NSIS step." -ForegroundColor Yellow
     exit 0
 }
 
@@ -107,14 +117,26 @@ Filename: "{app}\Dub by OP.exe"; Description: "Launch Dub by OP"; Flags: nowait 
 "@
 Set-Content -Path $IssPath -Value $IssContent -Encoding UTF8
 
-$Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
-if (-not $Iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-    $Iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+$IsccExe = $null
+$IsccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+if ($IsccCmd) {
+    $IsccExe = $IsccCmd.Source
+} else {
+    foreach ($cand in @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+    )) {
+        if (Test-Path $cand) {
+            $IsccExe = $cand
+            break
+        }
+    }
 }
 
-if ($Iscc) {
-    Write-Host "Compiling Windows installer with Inno Setup..." -ForegroundColor Cyan
-    & $Iscc.FullName $IssPath
+if ($IsccExe) {
+    Write-Host "Compiling Windows installer with Inno Setup ($IsccExe)..." -ForegroundColor Cyan
+    & $IsccExe $IssPath
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed!" }
     Write-Host "Installer created in $RepoRoot\dist" -ForegroundColor Green
 } else {

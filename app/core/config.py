@@ -356,10 +356,11 @@ def configure_logging(logs_dir: Path) -> Path:
         fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S")
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setFormatter(fmt)
-        sh = logging.StreamHandler(sys.stdout)
-        sh.setFormatter(fmt)
         root_logger.addHandler(fh)
-        root_logger.addHandler(sh)
+        if sys.stdout is not None:
+            sh = logging.StreamHandler(sys.stdout)
+            sh.setFormatter(fmt)
+            root_logger.addHandler(sh)
     return log_path
 
 
