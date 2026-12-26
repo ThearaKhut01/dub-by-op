@@ -441,12 +441,12 @@ class VideoPreviewCanvas(QWidget):
         self.btn_play.installEventFilter(ToolTipFilter(self.btn_play, 300, ToolTipPosition.TOP))
 
         self.btn_step_back = PushButton("-1s", self)
-        self.btn_step_back.setFixedSize(46, 30)
+        self.btn_step_back.setFixedSize(56, 30)
         self.btn_step_back.setToolTip("Step backward 1 second")
         self.btn_step_back.installEventFilter(ToolTipFilter(self.btn_step_back, 300, ToolTipPosition.TOP))
 
         self.btn_step_fwd = PushButton("+1s", self)
-        self.btn_step_fwd.setFixedSize(46, 30)
+        self.btn_step_fwd.setFixedSize(56, 30)
         self.btn_step_fwd.setToolTip("Step forward 1 second")
         self.btn_step_fwd.installEventFilter(ToolTipFilter(self.btn_step_fwd, 300, ToolTipPosition.TOP))
 
