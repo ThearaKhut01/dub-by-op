@@ -151,9 +151,13 @@ class InteractiveLayerItem(QGraphicsObject):
                 self.setGraphicsEffect(None)
                 self._blur_effect = None
 
+    def _pill_height(self) -> float:
+        return max(24.0, self.canvas_h * 0.026)
+
     def boundingRect(self) -> QRectF:
-        m = HANDLE_SIZE
-        return self._rect.adjusted(-m, -m, m, m)
+        m = max(HANDLE_SIZE, 16.0)
+        top_pad = max(m, self._pill_height() + 10.0)
+        return self._rect.adjusted(-m, -top_pad, m, m)
 
     def _corner_rects(self) -> Dict[str, QRectF]:
         r = self._rect
@@ -220,7 +224,7 @@ class InteractiveLayerItem(QGraphicsObject):
             painter.drawRect(r)
 
             # Proportional tag pill
-            pill_h = max(24.0, self.canvas_h * 0.026)
+            pill_h = self._pill_height()
             pill_w = min(r.width(), max(130.0, self.canvas_w * 0.24))
             tag_rect = QRectF(r.left(), max(0.0, r.top() - pill_h - 2.0), pill_w, pill_h)
             painter.fillRect(tag_rect, self.accent)
@@ -327,6 +331,7 @@ class _FitGraphicsView(QGraphicsView):
         )
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("background: transparent; border: none;")
 
