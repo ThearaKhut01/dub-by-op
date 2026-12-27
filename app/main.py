@@ -101,6 +101,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(load_app_icon())
+    # Keep running in the Windows system tray when the main window is closed with X
+    app.setQuitOnLastWindowClosed(False)
 
     # Single-instance guard: if Dub by OP is already open, focus it and exit immediately
     instance_guard = SingleInstanceGuard(parent=app)
@@ -138,11 +140,12 @@ def main() -> int:
         local_server=local_server,
     )
     instance_guard.activationRequested.connect(lambda: bring_window_to_front(window))
+    app.aboutToQuit.connect(window.shutdown_for_quit)
     window.show()
     try:
         return app.exec()
     finally:
-        local_server.stop()
+        window.shutdown_for_quit()
         instance_guard.release()
 
 

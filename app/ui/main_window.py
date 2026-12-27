@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import QRectF, QThread, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QPainter, QPalette
+from PySide6.QtGui import QAction, QColor, QPainter, QPalette
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QColorDialog,
     QDialog,
     QFileDialog,
@@ -22,7 +23,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMenu,
     QStackedWidget,
+    QSystemTrayIcon,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -100,6 +103,7 @@ from app.ui.window_chrome import (
     FluentMessageDialog,
     apply_dark_titlebar,
     apply_fluent_dialog_surface,
+    bring_window_to_front,
     get_available_caption_fonts,
     load_app_icon,
     load_brand_pixmap,
@@ -309,6 +313,11 @@ class MainWindow(FluentWindow):
         self.batch_jobs: List[BatchJob] = []
         self._active_worker: Optional[_StudioWorker] = None
         self._theme_toast: Optional[InfoBar] = None
+        self._quitting: bool = False
+        self._shutdown_done: bool = False
+        self._tray_hint_shown: bool = False
+        self._tray_icon: Optional[QSystemTrayIcon] = None
+        self._tray_menu: Optional[QMenu] = None
 
         # Audio preview player for single TTS clips
         self._audio_out = QAudioOutput(self)
@@ -469,6 +478,82 @@ class MainWindow(FluentWindow):
             position=NavigationItemPosition.BOTTOM,
             tooltip="Toggle Dark / Light theme",
         )
+        self.navigationInterface.addItem(
+            routeKey="nav_quit_app",
+            icon=FluentIcon.POWER_BUTTON,
+            text="Quit Dub",
+            onClick=self.quit_application,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+            tooltip="Stop background tasks and quit Dub by OP",
+        )
+        self._setup_system_tray()
+
+    def _setup_system_tray(self) -> None:
+        """Create Windows system tray icon so clicking X keeps Dub by OP running in the background."""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(load_app_icon(), self)
+        tray.setToolTip(f"{APP_NAME} v{APP_VERSION} — Running in background")
+
+        menu = QMenu(self)
+        act_open = QAction(f"Open {APP_NAME}", menu)
+        act_open.triggered.connect(self._restore_from_tray)
+        menu.addAction(act_open)
+        menu.addSeparator()
+        act_quit = QAction(f"Quit {APP_NAME}", menu)
+        act_quit.triggered.connect(self.quit_application)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_menu = menu
+        self._tray_icon = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        bring_window_to_front(self)
+
+    def quit_application(self) -> None:
+        """Explicitly stop all background work and terminate Dub by OP."""
+        self._quitting = True
+        self.shutdown_for_quit()
+        self.close()
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.quit()
+
+    def shutdown_for_quit(self) -> None:
+        """Idempotent full teardown executed only when actually quitting (not when hiding to tray)."""
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        self._auto_save_project()
+        if hasattr(self, "preview_original"):
+            self.preview_original.stop_playback()
+        if hasattr(self, "preview_design"):
+            self.preview_design.stop_playback()
+        if hasattr(self, "_audio_player"):
+            self._audio_player.stop()
+        if hasattr(self, "model_downloads") and self.model_downloads is not None:
+            self.model_downloads.cancel_all()
+        if self.local_server is not None:
+            self.local_server.stop()
+        if hasattr(self, "project_store") and self.project_store is not None:
+            self.project_store.close()
+        GLOBAL_MEMORY_REGISTRY.unload_all()
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.hide()
+            except Exception:
+                pass
 
     def switchTo(self, interface: QWidget) -> None:
         if self.stackedWidget.currentWidget() is interface:
@@ -2472,18 +2557,31 @@ class MainWindow(FluentWindow):
         logger.info("%s", text)
 
     def closeEvent(self, event) -> None:
-        self._auto_save_project()
-        if hasattr(self, "preview_original"):
-            self.preview_original.stop_playback()
-        if hasattr(self, "preview_design"):
-            self.preview_design.stop_playback()
-        if hasattr(self, "_audio_player"):
-            self._audio_player.stop()
-        if hasattr(self, "model_downloads") and self.model_downloads is not None:
-            self.model_downloads.cancel_all()
-        if self.local_server is not None:
-            self.local_server.stop()
-        if hasattr(self, "project_store") and self.project_store is not None:
-            self.project_store.close()
-        GLOBAL_MEMORY_REGISTRY.unload_all()
+        # Run in background (system tray) when user clicks the window X button,
+        # until they explicitly click "Quit Dub" / tray "Quit Dub by OP" or End Task.
+        if not self._quitting and self._tray_icon is not None and self._tray_icon.isVisible():
+            self._auto_save_project()
+            if hasattr(self, "preview_original"):
+                self.preview_original.stop_playback()
+            if hasattr(self, "preview_design"):
+                self.preview_design.stop_playback()
+            if hasattr(self, "_audio_player"):
+                self._audio_player.stop()
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                try:
+                    self._tray_icon.showMessage(
+                        APP_NAME,
+                        f"{APP_NAME} is still running in the background. Click the tray icon to reopen, or right-click → Quit {APP_NAME} to stop.",
+                        QSystemTrayIcon.MessageIcon.Information,
+                        3000,
+                    )
+                except Exception:
+                    pass
+            self._log("Window hidden to system tray (running in background).")
+            return
+
+        self.shutdown_for_quit()
         super().closeEvent(event)
