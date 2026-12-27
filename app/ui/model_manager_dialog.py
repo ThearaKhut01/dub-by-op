@@ -512,10 +512,16 @@ class ModelManagerDialog(QDialog):
         missing_pkgs = missing_optional_packages(spec)
         if missing_pkgs:
             req_txt = ", ".join(missing_pkgs)
+            hint = (
+                "Recommended: use an online provider in Providers (Local Web Gemini / Gemini API / OpenAI / Google Translate) "
+                "or install 'llama-cpp-python'."
+                if "llama_cpp" in missing_pkgs
+                else "Recommended: use the ★ Recommended ONNX model instead."
+            )
             box = FluentMessageDialog(
                 "Optional Runtime Not Installed",
-                f"{spec.name} requires optional package(s): {req_txt}, which are not installed in this ONNX-First Lite build.\n\n"
-                "Recommended: use the ★ Recommended ONNX model instead.\n\n"
+                f"{spec.name} requires optional package(s): {req_txt}, which are not installed in this build.\n\n"
+                f"{hint}\n\n"
                 "Download the model weights anyway?",
                 self,
                 ok_text="Download Anyway",
@@ -604,10 +610,15 @@ class ModelManagerDialog(QDialog):
             missing_pkgs = missing_optional_packages(spec)
             if missing_pkgs:
                 req_txt = " + ".join(missing_pkgs)
+                hint = (
+                    "Please install 'llama-cpp-python' (CPU wheel), or use an online translator in Providers."
+                    if "llama_cpp" in missing_pkgs
+                    else "Please click 'Set Active' on the ★ Recommended ONNX model instead, or run the Full PyTorch build."
+                )
                 box = FluentMessageDialog(
                     "Optional Package Required",
-                    f"{spec.name} cannot be activated because optional package(s) ({req_txt}) are not installed in this Lite build.\n\n"
-                    "Please click 'Set Active' on the ★ Recommended ONNX model instead, or run the Full PyTorch build.",
+                    f"{spec.name} cannot be activated because optional package(s) ({req_txt}) are not installed in this build.\n\n"
+                    f"{hint}",
                     self,
                     ok_text="OK",
                 )

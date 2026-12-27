@@ -51,7 +51,7 @@ if ($FullPyTorch) {
     )
 } else {
     $Excludes = @(
-        "torch", "torchvision", "torchaudio", "transformers", "demucs", "llama_cpp",
+        "torch", "torchvision", "torchaudio", "transformers", "demucs",
         "matplotlib", "pandas", "PIL.ImageTk", "tkinter", "pytest", "IPython"
     )
     $ExtraFullArgs = @()
@@ -79,6 +79,9 @@ $PyInstallerArgs = @(
     "--collect-submodules", "qfluentwidgets",
     "--collect-submodules", "qframelesswindow",
     "--collect-all", "playwright",
+    "--collect-binaries", "llama_cpp",
+    "--collect-data", "llama_cpp",
+    "--collect-submodules", "llama_cpp",
     "--collect-submodules", "local_api_server",
     "--collect-submodules", "uvicorn",
     "--collect-submodules", "h2",
@@ -87,7 +90,8 @@ $PyInstallerArgs = @(
     "--hidden-import", "edge_tts",
     "--hidden-import", "pydantic",
     "--hidden-import", "fastapi",
-    "--hidden-import", "httpx"
+    "--hidden-import", "httpx",
+    "--hidden-import", "diskcache"
 ) + $ExtraFullArgs + $ExcludeArgs + $AddBinArgs + @("app\main.py")
 
 Write-Host "Running PyInstaller --onedir..." -ForegroundColor Yellow
