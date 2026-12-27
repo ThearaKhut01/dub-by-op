@@ -47,7 +47,9 @@ if ($FullPyTorch) {
     )
     $ExtraFullArgs = @(
         "--collect-data", "demucs",
-        "--collect-submodules", "demucs"
+        "--collect-submodules", "demucs",
+        "--collect-data", "transformers",
+        "--hidden-import", "transformers.models.wav2vec2"
     )
 } else {
     $Excludes = @(
@@ -73,6 +75,8 @@ $PyInstallerArgs = @(
     "--collect-binaries", "sherpa_onnx",
     "--collect-binaries", "onnxruntime",
     "--collect-binaries", "ctranslate2",
+    "--collect-binaries", "soundfile",
+    "--collect-data", "soundfile",
     "--collect-data", "faster_whisper",
     "--collect-data", "certifi",
     "--collect-data", "qfluentwidgets",
@@ -88,6 +92,8 @@ $PyInstallerArgs = @(
     "--collect-submodules", "cryptography",
     "--hidden-import", "keyring.backends.Windows",
     "--hidden-import", "edge_tts",
+    "--hidden-import", "safetensors",
+    "--hidden-import", "safetensors.numpy",
     "--hidden-import", "pydantic",
     "--hidden-import", "fastapi",
     "--hidden-import", "httpx",
@@ -113,6 +119,7 @@ if ($SkipInstaller) {
 $IssPath = Join-Path $RepoRoot "build\dub_by_op.iss"
 $IssContent = @"
 [Setup]
+AppId={{7B6E6E15-9C7C-4D31-9B18-4D9A2F8B41E0}}
 AppName=Dub by OP
 AppVersion=$Version
 AppPublisher=OP Studio
