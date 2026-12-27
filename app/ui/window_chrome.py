@@ -105,23 +105,25 @@ class SingleInstanceGuard(QObject):
 
 
 def bring_window_to_front(window: QWidget) -> None:
-    """Restore a minimized/background window and bring it cleanly to the foreground."""
+    """Restore a minimized or tray-hidden window while preserving Maximized state cleanly."""
+    was_maximized = bool(window.windowState() & Qt.WindowState.WindowMaximized)
     if window.isMinimized():
-        window.showNormal()
+        if was_maximized:
+            window.showMaximized()
+        else:
+            window.showNormal()
     elif not window.isVisible():
-        window.show()
-    window.setWindowState((window.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        if was_maximized:
+            window.showMaximized()
+        else:
+            window.show()
     window.raise_()
     window.activateWindow()
     if sys.platform == "win32":
         try:
             hwnd = int(window.winId())
             if hwnd:
-                user32 = ctypes.windll.user32
-                SW_RESTORE = 9
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindow(hwnd, SW_RESTORE)
-                user32.SetForegroundWindow(hwnd)
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
         except Exception:
             pass
 

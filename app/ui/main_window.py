@@ -9,7 +9,7 @@ import traceback
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import QRectF, QThread, QTimer, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QPainter, QPalette
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -326,8 +326,14 @@ class MainWindow(FluentWindow):
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — AI Video Dubbing Studio")
         self.setWindowIcon(load_app_icon())
+        # Use opaque Fluent Dark/Light surface instead of transparent Win11 Mica so rapid
+        # taskbar minimize/restore never leaves ghosted frames or shifted client rects.
+        self.setMicaEffectEnabled(False)
+        self.setCustomBackgroundColor(QColor("#F3F3F3"), QColor("#202020"))
+        self.setMinimumSize(1024, 680)
         self.resize(1520, 940)
         self.navigationInterface.setExpandWidth(200)
+        self.navigationInterface.setCollapsible(True)
         self._build_ui()
         self._refresh_preset_dropdowns()
         self._refresh_readiness_badges()
@@ -2555,6 +2561,46 @@ class MainWindow(FluentWindow):
         if hasattr(self, "txt_log"):
             self.txt_log.appendPlainText(text)
         logger.info("%s", text)
+
+    def _sync_window_layout_after_restore(self) -> None:
+        """Re-align frameless title bar, navigation rail, and Studio layout after taskbar minimize/restore."""
+        if self.isMinimized() or not self.isVisible():
+            return
+        w, h = self.width(), self.height()
+        if w < 300 or h < 200:
+            return
+        # Ensure NavigationPanel stays cleanly docked inside NavigationInterface (never overlapping Studio)
+        panel = getattr(self.navigationInterface, "panel", None)
+        if panel is not None:
+            if panel.parent() is not self.navigationInterface:
+                panel.setParent(self.navigationInterface)
+                panel.move(0, 0)
+                panel.show()
+            nav_w = max(48, panel.width())
+            self.navigationInterface.setFixedWidth(nav_w)
+            panel.setFixedHeight(h)
+        self.titleBar.move(46, 0)
+        self.titleBar.resize(max(0, w - 46), self.titleBar.height())
+        self.titleBar.raise_()
+        if self.layout() is not None:
+            self.layout().invalidate()
+            self.layout().activate()
+        self.stackedWidget.updateGeometry()
+        if hasattr(self, "studio_interface"):
+            self.studio_interface.updateGeometry()
+        self.update()
+        self.repaint()
+
+    def resizeEvent(self, e) -> None:
+        if self.width() < 300 or self.height() < 200:
+            return
+        super().resizeEvent(e)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self.isMinimized():
+            QTimer.singleShot(0, self._sync_window_layout_after_restore)
+            QTimer.singleShot(50, self._sync_window_layout_after_restore)
 
     def closeEvent(self, event) -> None:
         # Run in background (system tray) when user clicks the window X button,
