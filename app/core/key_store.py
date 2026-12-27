@@ -230,6 +230,12 @@ class KeyPoolManager:
         if len(self._events) > 200:
             self._events = self._events[-200:]
 
+    def purge_key(self, provider: str, key: str) -> None:
+        """Remove runtime health entry for a deleted API key so it never lingers in Live Monitor."""
+        tk = (provider.strip().lower(), (key or "").strip())
+        with self._lock:
+            self._health.pop(tk, None)
+
     def snapshot_health(
         self,
         include_stored: bool = False,
@@ -239,11 +245,10 @@ class KeyPoolManager:
             if not include_stored:
                 return list(self._health.values())
             merged: List[KeyHealth] = []
-            seen: set[Tuple[str, str]] = set()
+            stored_set = set(stored_providers)
             for prov in stored_providers:
                 for idx, raw_key in enumerate(self.store.get_keys(prov)):
                     tk = (prov, raw_key)
-                    seen.add(tk)
                     existing = self._health.get(tk)
                     if existing is not None:
                         merged.append(existing)
@@ -256,7 +261,7 @@ class KeyPoolManager:
                             )
                         )
             for tk, h in self._health.items():
-                if tk not in seen:
+                if tk[0] not in stored_set:
                     merged.append(h)
             return merged
 

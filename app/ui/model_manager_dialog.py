@@ -227,6 +227,7 @@ class ModelManagerDialog(QDialog):
         self.hardware = hardware
         self.coordinator = download_coordinator or ModelDownloadCoordinator(manager, self)
         self._card_widgets: Dict[str, Dict[str, QWidget]] = {}
+        self._coordinator_disconnected = False
 
         self.coordinator.progress.connect(self._on_download_progress)
         self.coordinator.finished_ok.connect(self._on_download_finished)
@@ -656,6 +657,9 @@ class ModelManagerDialog(QDialog):
         self._refresh_all_cards()
 
     def _disconnect_coordinator(self) -> None:
+        if self._coordinator_disconnected:
+            return
+        self._coordinator_disconnected = True
         for sig, slot in (
             (self.coordinator.progress, self._on_download_progress),
             (self.coordinator.finished_ok, self._on_download_finished),

@@ -1101,6 +1101,8 @@ class MainWindow(FluentWindow):
         self._on_voice_mode_changed()
 
     def _sync_design_from_controls(self) -> None:
+        if getattr(self, "_syncing_design_controls", False):
+            return
         d = self.project.design
         d.canvas_preset = self.cmb_canvas.currentText()
         d.background.mode = self.cmb_bg_mode.currentText()
@@ -1130,10 +1132,48 @@ class MainWindow(FluentWindow):
 
         self.preview_original.apply_design(d)
 
+    def _apply_design_to_controls(self, d: DesignConfig) -> None:
+        """Sync UI Design & Brand controls to match a loaded project or preset without triggering overwrite."""
+        self._syncing_design_controls = True
+        try:
+            for cmb, val in (
+                (self.cmb_canvas, d.canvas_preset),
+                (self.cmb_bg_mode, d.background.mode),
+                (self.cmb_rotate, str(int(d.transform.rotate_deg))),
+                (self.cmb_cap_style, d.captions.style),
+                (self.cmb_cap_font, d.captions.font_family),
+            ):
+                idx = cmb.findText(val)
+                if idx >= 0:
+                    cmb.setCurrentIndex(idx)
+            self.sld_bg_blur.setValue(int(round(d.background.blur_sigma)))
+            self.chk_flip_h.setChecked(bool(d.transform.flip_h))
+            self.chk_flip_v.setChecked(bool(d.transform.flip_v))
+            self.chk_blur_box.setChecked(bool(d.blur_box.enabled))
+            self.sld_bb_blur.setValue(int(round(d.blur_box.blur_strength)))
+            self.chk_text.setChecked(bool(d.text_overlay.enabled))
+            self.ed_brand_text.setText(d.text_overlay.text or "")
+            self.spn_text_size.setValue(int(d.text_overlay.font_size))
+            self.sld_txt_blur.setValue(int(round(d.text_overlay.blur)))
+            self.sld_txt_op.setValue(int(round(d.text_overlay.opacity * 100)))
+            self.chk_logo.setChecked(bool(d.logo_overlay.enabled))
+            self.sld_logo_blur.setValue(int(round(d.logo_overlay.blur)))
+            self.sld_logo_op.setValue(int(round(d.logo_overlay.opacity * 100)))
+            self.chk_sponsor.setChecked(bool(d.sponsor_video.enabled))
+            self.chk_sp_loop.setChecked(bool(d.sponsor_video.loop))
+            self.sld_sp_blur.setValue(int(round(d.sponsor_video.blur)))
+            self.sld_sp_op.setValue(int(round(d.sponsor_video.opacity * 100)))
+            self.chk_captions.setChecked(bool(d.captions.enabled))
+            self.spn_cap_size.setValue(int(d.captions.font_size))
+            self.spn_words_cue.setValue(int(d.captions.words_per_cue))
+        finally:
+            self._syncing_design_controls = False
+
     def _on_canvas_layer_rect_changed(self, layer_id: str, nrect: NormalizedRect) -> None:
         d = self.project.design
         if layer_id == "video":
             d.transform.rect = nrect
+            self.preview_original._refresh_background_and_video()
         elif layer_id == "blur_box":
             d.blur_box.rect = nrect
         elif layer_id == "logo":
@@ -1174,7 +1214,8 @@ class MainWindow(FluentWindow):
         if not path:
             return
         dest = self.paths.overlays / Path(path).name
-        shutil.copy2(path, dest)
+        if Path(path).resolve() != dest.resolve():
+            shutil.copy2(path, dest)
         self.project.design.logo_overlay.image_path = str(dest)
         self.chk_logo.setChecked(True)
         self._sync_design_from_controls()
@@ -1185,7 +1226,8 @@ class MainWindow(FluentWindow):
         if not path:
             return
         dest = self.paths.overlays / Path(path).name
-        shutil.copy2(path, dest)
+        if Path(path).resolve() != dest.resolve():
+            shutil.copy2(path, dest)
         self.project.design.sponsor_video.video_path = str(dest)
         self.chk_sponsor.setChecked(True)
         self._sync_design_from_controls()
@@ -1299,6 +1341,7 @@ class MainWindow(FluentWindow):
 
     def _apply_loaded_project(self, loaded: ProjectState) -> None:
         self.project = loaded
+        self._apply_design_to_controls(loaded.design)
         if loaded.source_video and Path(loaded.source_video).exists():
             self.lbl_video_name.setText(
                 f"{Path(loaded.source_video).name} ({loaded.width}×{loaded.height}, {loaded.duration:.1f}s)"
@@ -1526,6 +1569,7 @@ class MainWindow(FluentWindow):
         if not data:
             return
         self.project.design = data["design"]  # type: ignore[assignment]
+        self._apply_design_to_controls(self.project.design)
         self.preview_original.apply_design(self.project.design)
         self._log(f"Loaded studio preset: {name}")
         InfoBar.success("Preset Loaded", f"Applied preset '{name}'.", duration=2000, parent=self)
@@ -2268,15 +2312,29 @@ class MainWindow(FluentWindow):
         if not self._ensure_provider_ready():
             return
 
+        # Snapshot UI widget state on the main thread before spawning the background QThread
+        snap_design = DesignConfig.from_dict(self.project.design.to_dict())
+        snap_male_v, snap_female_v = self._resolved_voices()
+        snap_target_lang = str(self.cmb_tgt_lang.currentData() or "km")
+        snap_src_lang = self.cmb_src_lang.currentText()
+        snap_use_sep = self.chk_sep.isChecked()
+        snap_voice_mode = self._current_voice_mode()
+        snap_sep_model = self.settings.active_separator_model
+        snap_stt_model = self.settings.active_stt_model
+        snap_gen_model = self.settings.active_gender_model
+        snap_prov = self.settings.active_translation_provider
+        snap_tr_model, snap_tr_base_url = self._resolve_translation_params(snap_prov)
+        snap_ffmpeg = self.settings.ffmpeg_custom_path
+
         def _work(cb):
             total = len(self.batch_jobs)
             for idx, job in enumerate(self.batch_jobs):
                 job.status = "running"
                 cb(int(idx / total * 100), f"[Batch {idx + 1}/{total}] Processing {Path(job.video_path).name}...")
                 try:
-                    design = self.project.design
-                    male_v, female_v = self._resolved_voices()
-                    target_lang = str(self.cmb_tgt_lang.currentData() or "km")
+                    design = DesignConfig.from_dict(snap_design.to_dict())
+                    male_v, female_v = snap_male_v, snap_female_v
+                    target_lang = snap_target_lang
                     if job.preset_name != "Current Studio Design":
                         loaded = self.project_store.load_preset(job.preset_name)
                         if loaded:
@@ -2285,7 +2343,7 @@ class MainWindow(FluentWindow):
                             female_v = str(loaded["female_voice"])
                             target_lang = str(loaded["target_language"])
 
-                    info = probe_media(job.video_path, custom_ffmpeg=self.settings.ffmpeg_custom_path)
+                    info = probe_media(job.video_path, custom_ffmpeg=snap_ffmpeg)
                     b_proj = ProjectState(
                         name=Path(job.video_path).stem,
                         source_video=job.video_path,
@@ -2296,30 +2354,28 @@ class MainWindow(FluentWindow):
                         design=design,
                     )
                     ws = self.project_store.project_workspace(b_proj.id)
-                    raw_wav = extract_audio_wav(job.video_path, str(ws / "audio" / "original.wav"))
+                    raw_wav = extract_audio_wav(job.video_path, str(ws / "audio" / "original.wav"), custom_ffmpeg=snap_ffmpeg)
                     speech_wav = str(raw_wav)
                     bgm_wav: Optional[Path] = None
 
-                    if self.chk_sep.isChecked() and self.model_manager.is_installed(self.settings.active_separator_model):
+                    if snap_use_sep and self.model_manager.is_installed(snap_sep_model):
                         sep_res = self.separator.separate(
                             raw_wav,
                             ws / "stems",
-                            self.settings.active_separator_model,
-                            self.model_manager.model_dir(self.settings.active_separator_model),
+                            snap_sep_model,
+                            self.model_manager.model_dir(snap_sep_model),
                         )
                         speech_wav = str(sep_res.vocals_wav)
                         bgm_wav = sep_res.bgm_wav
 
-                    stt_id = self.settings.active_stt_model
-                    stt_dir = self.model_manager.model_dir(stt_id)
-                    if stt_id.startswith("whisper-"):
-                        segs = self.stt_whisper.transcribe(speech_wav, stt_id, stt_dir, self.cmb_src_lang.currentText())
+                    stt_dir = self.model_manager.model_dir(snap_stt_model)
+                    if snap_stt_model.startswith("whisper-"):
+                        segs = self.stt_whisper.transcribe(speech_wav, snap_stt_model, stt_dir, snap_src_lang)
                     else:
-                        segs = self.stt_sensevoice.transcribe(speech_wav, stt_dir, self.cmb_src_lang.currentText())
+                        segs = self.stt_sensevoice.transcribe(speech_wav, stt_dir, snap_src_lang)
 
-                    voice_mode = self._current_voice_mode()
-                    if voice_mode in ("male_only", "female_only"):
-                        forced = "male" if voice_mode == "male_only" else "female"
+                    if snap_voice_mode in ("male_only", "female_only"):
+                        forced = "male" if snap_voice_mode == "male_only" else "female"
                         v_id = male_v if forced == "male" else female_v
                         for s in segs:
                             s.gender = forced
@@ -2330,19 +2386,17 @@ class MainWindow(FluentWindow):
                         self.gender_engine.detect_for_segments(
                             speech_wav,
                             segs,
-                            model_id=self.settings.active_gender_model,
-                            model_dir=self.model_manager.model_dir(self.settings.active_gender_model),
+                            model_id=snap_gen_model,
+                            model_dir=self.model_manager.model_dir(snap_gen_model),
                             male_voice=male_v,
                             female_voice=female_v,
                         )
-                    prov = self.settings.active_translation_provider
-                    tr_model, tr_base_url = self._resolve_translation_params(prov)
                     self.translator.translate_segments(
                         segs,
-                        provider=prov,
+                        provider=snap_prov,
                         target_lang=target_lang,
-                        model=tr_model,
-                        custom_base_url=tr_base_url,
+                        model=snap_tr_model,
+                        custom_base_url=snap_tr_base_url,
                         offline_gguf_path=self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf",
                     )
                     self.tts_engine.synthesize_segments(segs, ws / "dub", male_v, female_v, target_lang)
@@ -2419,9 +2473,17 @@ class MainWindow(FluentWindow):
 
     def closeEvent(self, event) -> None:
         self._auto_save_project()
+        if hasattr(self, "preview_original"):
+            self.preview_original.stop_playback()
+        if hasattr(self, "preview_design"):
+            self.preview_design.stop_playback()
+        if hasattr(self, "_audio_player"):
+            self._audio_player.stop()
         if hasattr(self, "model_downloads") and self.model_downloads is not None:
             self.model_downloads.cancel_all()
         if self.local_server is not None:
             self.local_server.stop()
+        if hasattr(self, "project_store") and self.project_store is not None:
+            self.project_store.close()
         GLOBAL_MEMORY_REGISTRY.unload_all()
         super().closeEvent(event)

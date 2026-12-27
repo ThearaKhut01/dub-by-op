@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import List
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -259,6 +259,12 @@ class DubbingTableWidget(QWidget):
         elif col == 4:
             seg.translated_text = item.text().strip()
             seg.leak_warning = ""
+            self._populating = True
+            try:
+                item.setBackground(QBrush())
+                item.setToolTip("")
+            finally:
+                self._populating = False
             self.segmentsModified.emit()
 
     def _delete_row(self, row: int) -> None:

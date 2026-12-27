@@ -546,8 +546,26 @@ class ProvidersDialog(QDialog):
         InfoBar.success("Key Saved", "Added key to Windows Credential Manager.", duration=2000, parent=self)
 
     def _remove_key(self, idx: int) -> None:
-        self.key_pool.store.remove_key(self._current_provider(), idx)
+        prov = self._current_provider()
+        keys = self.key_pool.store.get_keys(prov)
+        removed_key = keys[idx] if 0 <= idx < len(keys) else None
+        self.key_pool.store.remove_key(prov, idx)
+        if removed_key:
+            self.key_pool.purge_key(prov, removed_key)
         self._load_provider_keys()
+        self._refresh_monitor()
+
+    def _stop_refresh_timer(self) -> None:
+        if hasattr(self, "_timer") and self._timer is not None and self._timer.isActive():
+            self._timer.stop()
+
+    def done(self, result: int) -> None:
+        self._stop_refresh_timer()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._stop_refresh_timer()
+        super().closeEvent(event)
 
     def _save_settings(self) -> None:
         prov = self._current_provider()
