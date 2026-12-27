@@ -466,6 +466,7 @@ class VideoPreviewCanvas(QWidget):
         self.btn_play.clicked.connect(self.toggle_play)
         self.slider.sliderPressed.connect(self._on_slider_pressed)
         self.slider.sliderReleased.connect(self._on_slider_released)
+        self.slider.clicked.connect(self._on_slider_clicked)
         self.btn_step_back.clicked.connect(lambda: self.seek_relative(-1.0))
         self.btn_step_fwd.clicked.connect(lambda: self.seek_relative(1.0))
 
@@ -490,9 +491,7 @@ class VideoPreviewCanvas(QWidget):
         self._current_pixmap = None
         self._media_player.setSource(QUrl())
         self._sample_caption = "សួស្តី! Dub by OP Studio Preview"
-        self.slider.blockSignals(True)
-        self.slider.setValue(0)
-        self.slider.blockSignals(False)
+        self._set_slider_value(0)
         self.lbl_time.setText("00:00 / 00:00")
         self._refresh_background_and_video()
         self._refresh_overlays()
@@ -532,19 +531,30 @@ class VideoPreviewCanvas(QWidget):
         self._current_pixmap = QPixmap.fromImage(img)
         self._refresh_background_and_video()
 
+    def _set_slider_value(self, value: int) -> None:
+        """Update Fluent Slider value without blocking its internal handle-reposition signal."""
+        clamped = max(self.slider.minimum(), min(self.slider.maximum(), int(value)))
+        self.slider.setValue(clamped)
+        if hasattr(self.slider, "_adjustHandlePos"):
+            self.slider._adjustHandlePos()
+
     def _on_media_position_changed(self, pos_ms: int) -> None:
         if self._duration <= 0 or self._dragging_slider:
             return
         ts = max(0.0, min(self._duration, pos_ms / 1000.0))
         self._current_ts = ts
-        self.slider.blockSignals(True)
-        self.slider.setValue(int((ts / self._duration) * 1000))
-        self.slider.blockSignals(False)
+        self._set_slider_value(int((ts / self._duration) * 1000))
         self.lbl_time.setText(f"{self._fmt(ts)} / {self._fmt(self._duration)}")
         self.timeScrubbed.emit(ts)
 
     def _on_slider_pressed(self) -> None:
         self._dragging_slider = True
+
+    def _on_slider_clicked(self, value: int) -> None:
+        if self._duration <= 0:
+            return
+        ts = (value / 1000.0) * self._duration
+        self.seek_to(ts)
 
     def set_sample_caption(self, text: str) -> None:
         self._sample_caption = text or "សួស្តី! Dub by OP Studio Preview"
@@ -560,9 +570,7 @@ class VideoPreviewCanvas(QWidget):
         ts = max(0.0, min(self._duration, timestamp_s)) if self._duration > 0 else 0.0
         self._current_ts = ts
         if self._duration > 0:
-            self.slider.blockSignals(True)
-            self.slider.setValue(int((ts / self._duration) * 1000))
-            self.slider.blockSignals(False)
+            self._set_slider_value(int((ts / self._duration) * 1000))
         self.lbl_time.setText(f"{self._fmt(ts)} / {self._fmt(self._duration)}")
         if sync_player and self._video_path:
             self._media_player.setPosition(int(ts * 1000))
