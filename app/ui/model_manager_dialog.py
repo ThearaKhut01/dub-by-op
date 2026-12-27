@@ -506,9 +506,9 @@ class ModelManagerDialog(QDialog):
             is_active_ready = bool(active and installed and not downloading)
             card.set_active_highlight(is_active_ready)
             if is_active_ready:
-                lbl_status.setTextColor("#15803D", "#4ADE80")
+                lbl_status.setTextColor(QColor("#15803D"), QColor("#4ADE80"))
             else:
-                lbl_status.setTextColor("#475569", "#CBD5E1")
+                lbl_status.setTextColor(QColor("#000000"), QColor("#FFFFFF"))
 
             if downloading:
                 bar.setVisible(True)
