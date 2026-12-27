@@ -159,16 +159,24 @@ class InteractiveLayerItem(QGraphicsObject):
                 self._blur_effect = None
 
     def _pill_height(self) -> float:
-        return max(24.0, self.canvas_h * 0.026)
+        return max(26.0, self.canvas_h * 0.028)
+
+    def _handle_size(self) -> float:
+        """Proportional visual handle size (~10-13 screen px across 720p/1080p/vertical canvases)."""
+        return max(28.0, min(self.canvas_w, self.canvas_h) * 0.042)
+
+    def _hit_margin(self) -> float:
+        """Generous invisible grab radius around corners & edges so handles are effortless to drag."""
+        return self._handle_size() * 0.95
 
     def boundingRect(self) -> QRectF:
-        m = max(HANDLE_SIZE, 16.0)
-        top_pad = max(m, self._pill_height() + 10.0)
+        m = max(self._hit_margin() + 6.0, 24.0)
+        top_pad = max(m, self._pill_height() + 12.0)
         return self._rect.adjusted(-m, -top_pad, m, m)
 
-    def _corner_rects(self) -> Dict[str, QRectF]:
+    def _corner_rects(self, scale: float = 1.0) -> Dict[str, QRectF]:
         r = self._rect
-        hs = HANDLE_SIZE
+        hs = self._handle_size() * scale
         half = hs * 0.5
         return {
             "tl": QRectF(r.left() - half, r.top() - half, hs, hs),
@@ -176,6 +184,33 @@ class InteractiveLayerItem(QGraphicsObject):
             "bl": QRectF(r.left() - half, r.bottom() - half, hs, hs),
             "br": QRectF(r.right() - half, r.bottom() - half, hs, hs),
         }
+
+    def _edge_rects(self, scale: float = 1.0) -> Dict[str, QRectF]:
+        r = self._rect
+        hs = self._handle_size()
+        long_len = min(hs * 1.45, max(hs * 0.7, r.width() * 0.25)) * scale
+        long_v = min(hs * 1.45, max(hs * 0.7, r.height() * 0.25)) * scale
+        thick = hs * 0.45 * scale
+        cx = r.center().x()
+        cy = r.center().y()
+        out: Dict[str, QRectF] = {}
+        if r.width() >= hs * 2.4:
+            out["t"] = QRectF(cx - long_len * 0.5, r.top() - thick * 0.5, long_len, thick)
+            out["b"] = QRectF(cx - long_len * 0.5, r.bottom() - thick * 0.5, long_len, thick)
+        if r.height() >= hs * 2.4:
+            out["l"] = QRectF(r.left() - thick * 0.5, cy - long_v * 0.5, thick, long_v)
+            out["r"] = QRectF(r.right() - thick * 0.5, cy - long_v * 0.5, thick, long_v)
+        return out
+
+    def _hit_test_handle(self, pos: QPointF) -> Optional[str]:
+        # Corners have top priority with generous 1.85x invisible grab zone
+        for name, hr in self._corner_rects(scale=1.85).items():
+            if hr.contains(pos):
+                return name
+        for name, hr in self._edge_rects(scale=1.9).items():
+            if hr.contains(pos):
+                return name
+        return None
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -223,9 +258,11 @@ class InteractiveLayerItem(QGraphicsObject):
         else:
             painter.fillRect(r, QColor(self.accent.red(), self.accent.green(), self.accent.blue(), 40))
 
-        # Interactive selection border & 4 corner resize handles
+        # Interactive selection border & large 8-point resize handles (4 corners + 4 edges)
         if self.interactive and (self.isSelected() or self._active_handle is not None):
-            pen = QPen(self.accent, max(2.0, self.canvas_w * 0.003))
+            hs = self._handle_size()
+            stroke_w = max(2.5, hs * 0.11)
+            pen = QPen(self.accent, stroke_w)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(r)
@@ -233,7 +270,7 @@ class InteractiveLayerItem(QGraphicsObject):
             # Proportional tag pill
             pill_h = self._pill_height()
             pill_w = min(r.width(), max(130.0, self.canvas_w * 0.24))
-            tag_rect = QRectF(r.left(), max(0.0, r.top() - pill_h - 2.0), pill_w, pill_h)
+            tag_rect = QRectF(r.left(), max(0.0, r.top() - pill_h - 4.0), pill_w, pill_h)
             painter.fillRect(tag_rect, self.accent)
             painter.setPen(QColor("#0B1120"))
             tf_font = QFont("Segoe UI")
@@ -242,40 +279,59 @@ class InteractiveLayerItem(QGraphicsObject):
             painter.setFont(tf_font)
             painter.drawText(tag_rect.adjusted(8, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter, self.label)
 
-            # Corner handles
-            painter.setBrush(QBrush(QColor("#FFFFFF")))
-            painter.setPen(QPen(self.accent, 2.0))
-            for h_rect in self._corner_rects().values():
-                painter.drawRoundedRect(h_rect, 3, 3)
+            # Edge pill handles (top, bottom, left, right)
+            hovered_h = getattr(self, "_hover_handle", None)
+            for name, e_rect in self._edge_rects().items():
+                is_hot = (name == hovered_h) or (name == self._active_handle)
+                painter.setBrush(QBrush(self.accent if is_hot else QColor("#FFFFFF")))
+                painter.setPen(QPen(QColor("#0B1120") if is_hot else self.accent, max(2.0, stroke_w * 0.85)))
+                rad = min(e_rect.width(), e_rect.height()) * 0.45
+                painter.drawRoundedRect(e_rect, rad, rad)
+
+            # Large corner handles (white fill + bold accent outline + highlight on hover/drag)
+            for name, h_rect in self._corner_rects().items():
+                is_hot = (name == hovered_h) or (name == self._active_handle)
+                draw_rect = h_rect.adjusted(-3.0, -3.0, 3.0, 3.0) if is_hot else h_rect
+                painter.setBrush(QBrush(self.accent if is_hot else QColor("#FFFFFF")))
+                painter.setPen(QPen(QColor("#FFFFFF") if is_hot else self.accent, max(2.5, stroke_w)))
+                painter.drawRoundedRect(draw_rect, hs * 0.28, hs * 0.28)
 
     def hoverMoveEvent(self, event) -> None:
         if not self.interactive:
             return
-        pos = event.pos()
-        for name, hr in self._corner_rects().items():
-            if hr.contains(pos):
-                if name in ("tl", "br"):
-                    self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-                else:
-                    self.setCursor(Qt.CursorShape.SizeBDiagCursor)
-                return
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        hit = self._hit_test_handle(event.pos())
+        if getattr(self, "_hover_handle", None) != hit:
+            self._hover_handle = hit
+            self.update()
+        if hit in ("tl", "br"):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        elif hit in ("tr", "bl"):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+        elif hit in ("t", "b"):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        elif hit in ("l", "r"):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        else:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def hoverLeaveEvent(self, event) -> None:
+        if getattr(self, "_hover_handle", None) is not None:
+            self._hover_handle = None
+            self.update()
+        super().hoverLeaveEvent(event)
 
     def mousePressEvent(self, event) -> None:
         if not self.interactive or event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
         self.setSelected(True)
-        pos = event.pos()
-        self._active_handle = "move"
-        for name, hr in self._corner_rects().items():
-            if hr.contains(pos):
-                self._active_handle = name
-                break
+        hit = self._hit_test_handle(event.pos())
+        self._active_handle = hit if hit is not None else "move"
         self._drag_start_scene = event.scenePos()
         self._drag_start_rect = QRectF(self._rect)
         if self._active_handle == "move":
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self.update()
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
@@ -286,30 +342,20 @@ class InteractiveLayerItem(QGraphicsObject):
         min_w = max(24.0, self.canvas_w * 0.04)
         min_h = max(24.0, self.canvas_h * 0.04)
 
-        if self._active_handle == "move":
+        h = self._active_handle
+        if h == "move":
             nx = max(0.0, min(self.canvas_w - r.width(), r.x() + delta.x()))
             ny = max(0.0, min(self.canvas_h - r.height(), r.y() + delta.y()))
             r.moveTopLeft(QPointF(nx, ny))
-        elif self._active_handle == "tl":
-            nl = max(0.0, min(r.right() - min_w, r.left() + delta.x()))
-            nt = max(0.0, min(r.bottom() - min_h, r.top() + delta.y()))
-            r.setLeft(nl)
-            r.setTop(nt)
-        elif self._active_handle == "tr":
-            nr = min(self.canvas_w, max(r.left() + min_w, r.right() + delta.x()))
-            nt = max(0.0, min(r.bottom() - min_h, r.top() + delta.y()))
-            r.setRight(nr)
-            r.setTop(nt)
-        elif self._active_handle == "bl":
-            nl = max(0.0, min(r.right() - min_w, r.left() + delta.x()))
-            nb = min(self.canvas_h, max(r.top() + min_h, r.bottom() + delta.y()))
-            r.setLeft(nl)
-            r.setBottom(nb)
-        elif self._active_handle == "br":
-            nr = min(self.canvas_w, max(r.left() + min_w, r.right() + delta.x()))
-            nb = min(self.canvas_h, max(r.top() + min_h, r.bottom() + delta.y()))
-            r.setRight(nr)
-            r.setBottom(nb)
+        else:
+            if h in ("tl", "bl", "l"):
+                r.setLeft(max(0.0, min(r.right() - min_w, r.left() + delta.x())))
+            if h in ("tr", "br", "r"):
+                r.setRight(min(self.canvas_w, max(r.left() + min_w, r.right() + delta.x())))
+            if h in ("tl", "tr", "t"):
+                r.setTop(max(0.0, min(r.bottom() - min_h, r.top() + delta.y())))
+            if h in ("bl", "br", "b"):
+                r.setBottom(min(self.canvas_h, max(r.top() + min_h, r.bottom() + delta.y())))
 
         self.prepareGeometryChange()
         self._rect = r
@@ -346,6 +392,10 @@ class _FitGraphicsView(QGraphicsView):
         super().resizeEvent(event)
         if self.scene() is not None:
             self.fitInView(self.scene().sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def wheelEvent(self, event) -> None:
+        # Let mouse-wheel scrolling bubble up to the parent Studio ScrollArea
+        event.ignore()
 
 
 class VideoPreviewCanvas(QWidget):

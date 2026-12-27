@@ -9,19 +9,19 @@ import traceback
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QRectF, QThread, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QColorDialog,
     QDialog,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QSplitter,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -43,6 +43,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     ProgressBar,
     PushButton,
+    ScrollArea,
     SegmentedWidget,
     SimpleCardWidget,
     Slider,
@@ -159,6 +160,97 @@ class _PresetNameDialog(QDialog):
         lay.addLayout(btn_row)
 
 
+class _WorkspaceResizeHandle(QWidget):
+    """Subtle Fluent drag handle to resize the Studio preview area up/down without crushing the Dubbing Track."""
+
+    heightChanged = Signal(int)
+    resetRequested = Signal()
+
+    def __init__(self, target: QWidget, min_height: int = 380, max_height: int = 1100, parent=None) -> None:
+        super().__init__(parent)
+        self._target = target
+        self._min_h = min_height
+        self._max_h = max_height
+        self._hovered = False
+        self._dragging = False
+        self._press_global_y = 0.0
+        self._start_h = target.height()
+
+        self.setFixedHeight(14)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setMouseTracking(True)
+        self.setToolTip("Drag up or down to resize preview (double-click to reset)")
+        self.installEventFilter(ToolTipFilter(self, 400, ToolTipPosition.TOP))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._press_global_y = float(event.globalPosition().y())
+            self._start_h = self._target.height()
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            dy = int(round(float(event.globalPosition().y()) - self._press_global_y))
+            new_h = max(self._min_h, min(self._max_h, self._start_h + dy))
+            if new_h != self._target.height():
+                self.heightChanged.emit(new_h)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.update()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.resetRequested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = isDarkTheme()
+
+        # Subtle hairline divider (replaces harsh default white QSplitter bar)
+        line_color = QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 20)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(line_color)
+        cy = self.height() / 2.0
+        painter.drawRoundedRect(QRectF(12.0, cy - 0.5, max(0.0, self.width() - 24.0), 1.0), 0.5, 0.5)
+
+        # Centered pill grip indicator
+        if self._dragging or self._hovered:
+            pill_color = QColor("#38BDF8") if dark else QColor("#0284C7")
+            pill_w = 64.0
+        else:
+            pill_color = QColor(255, 255, 255, 72) if dark else QColor(0, 0, 0, 64)
+            pill_w = 48.0
+        px = (self.width() - pill_w) / 2.0
+        painter.setBrush(pill_color)
+        painter.drawRoundedRect(QRectF(px, cy - 2.0, pill_w, 4.0), 2.0, 2.0)
+
+
 class MainWindow(FluentWindow):
     """Production Windows 11 Fluent Design desktop studio window for Dub by OP."""
 
@@ -245,15 +337,43 @@ class MainWindow(FluentWindow):
         main_row.setContentsMargins(14, 12, 14, 14)
         main_row.setSpacing(12)
 
-        # Left workflow card
+        # Left workflow sidebar inside a frameless scroll area (safe on short displays)
+        sidebar_scroll = ScrollArea(self.studio_interface)
+        sidebar_scroll.setWidgetResizable(True)
+        sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar_scroll.setFixedWidth(292)
+        sidebar_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+
+        sidebar_wrap = QWidget(sidebar_scroll)
+        sidebar_wrap.setObjectName("sidebarScrollContent")
+        sidebar_wrap.setStyleSheet("#sidebarScrollContent { background: transparent; }")
+        sidebar_wrap_lay = QVBoxLayout(sidebar_wrap)
+        sidebar_wrap_lay.setContentsMargins(0, 0, 4, 0)
+        sidebar_wrap_lay.setSpacing(0)
         sidebar = self._build_workflow_sidebar()
-        main_row.addWidget(sidebar)
+        sidebar_wrap_lay.addWidget(sidebar)
+        sidebar_scroll.setWidget(sidebar_wrap)
+        main_row.addWidget(sidebar_scroll)
 
-        # Center/Right vertical splitter: Previews + Design Bar on top, Dubbing Track on bottom
-        vsplit = QSplitter(Qt.Orientation.Vertical, self.studio_interface)
+        # Center/Right scrollable workspace: Previews + Design Bar on top, drag handle, Dubbing Track below.
+        # Resizing the preview area down expands the scrollable page smoothly instead of hiding the Dubbing Track.
+        self._studio_scroll = ScrollArea(self.studio_interface)
+        self._studio_scroll.setWidgetResizable(True)
+        self._studio_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._studio_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._studio_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 
-        top_area = QWidget(vsplit)
-        top_lay = QVBoxLayout(top_area)
+        workspace = QWidget(self._studio_scroll)
+        workspace.setObjectName("studioScrollContent")
+        workspace.setStyleSheet("#studioScrollContent { background: transparent; }")
+        ws_lay = QVBoxLayout(workspace)
+        ws_lay.setContentsMargins(0, 0, 6, 0)
+        ws_lay.setSpacing(4)
+
+        self._studio_top_area = QWidget(workspace)
+        self._studio_top_area.setFixedHeight(540)
+        top_lay = QVBoxLayout(self._studio_top_area)
         top_lay.setContentsMargins(0, 0, 0, 0)
         top_lay.setSpacing(10)
 
@@ -273,10 +393,19 @@ class MainWindow(FluentWindow):
 
         # Fluent Design & Brand control bar
         top_lay.addWidget(self._build_design_brand_bar())
-        vsplit.addWidget(top_area)
+        ws_lay.addWidget(self._studio_top_area)
 
-        # Dubbing Track card inside Studio
-        track_card = CardWidget(vsplit)
+        # Subtle Fluent drag handle (up shrinks preview, down enlarges preview + activates main page scroll)
+        self._workspace_resize_handle = _WorkspaceResizeHandle(
+            self._studio_top_area, min_height=380, max_height=1100, parent=workspace
+        )
+        self._workspace_resize_handle.heightChanged.connect(self._on_studio_preview_resized)
+        self._workspace_resize_handle.resetRequested.connect(self._reset_studio_preview_height)
+        ws_lay.addWidget(self._workspace_resize_handle)
+
+        # Dubbing Track card inside Studio (always retains full readable height; page scrolls when preview is tall)
+        track_card = SimpleCardWidget(workspace)
+        track_card.setMinimumHeight(320)
         track_lay = QVBoxLayout(track_card)
         track_lay.setContentsMargins(12, 10, 12, 12)
         track_lay.setSpacing(6)
@@ -290,10 +419,10 @@ class MainWindow(FluentWindow):
         self.dubbing_table.segmentSelected.connect(self._on_segment_selected)
         self.dubbing_table.segmentsModified.connect(self._auto_save_project)
         track_lay.addWidget(self.dubbing_table, 1)
-        vsplit.addWidget(track_card)
+        ws_lay.addWidget(track_card, 1)
 
-        vsplit.setSizes([540, 340])
-        main_row.addWidget(vsplit, 1)
+        self._studio_scroll.setWidget(workspace)
+        main_row.addWidget(self._studio_scroll, 1)
 
         # Sub-Interface 2: Batch Queue
         self.batch_interface = self._build_batch_queue_tab()
@@ -346,6 +475,14 @@ class MainWindow(FluentWindow):
             return
         super().switchTo(interface)
 
+    def _on_studio_preview_resized(self, new_height: int) -> None:
+        self._studio_top_area.setFixedHeight(int(new_height))
+
+    def _reset_studio_preview_height(self) -> None:
+        vp_h = self._studio_scroll.viewport().height() if hasattr(self, "_studio_scroll") else 880
+        default_h = max(420, min(600, int(vp_h * 0.58)))
+        self._studio_top_area.setFixedHeight(default_h)
+
     def _toggle_theme(self) -> None:
         if self._theme_toast is not None:
             try:
@@ -358,6 +495,8 @@ class MainWindow(FluentWindow):
 
         toggleTheme()
         self._refresh_readiness_badges()
+        if hasattr(self, "_workspace_resize_handle"):
+            self._workspace_resize_handle.update()
         mode_name = "Dark" if isDarkTheme() else "Light"
 
         def _show_toast() -> None:
