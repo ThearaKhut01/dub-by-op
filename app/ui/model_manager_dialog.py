@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -294,6 +295,7 @@ class ModelManagerDialog(QDialog):
     def _build_step_page(self, step_num: int) -> QWidget:
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
 
@@ -310,9 +312,15 @@ class ModelManagerDialog(QDialog):
             4: ("Step 4 — Optional NVIDIA CUDA Pack", "Not required on CPU-only PCs. Install only on NVIDIA GPUs for CUDA acceleration."),
         }
         h_title, h_sub = headers[step_num]
-        lay.addWidget(SubtitleLabel(h_title, container))
+        lbl_t = SubtitleLabel(h_title, container)
+        lbl_t.setWordWrap(True)
+        lbl_t.setMinimumWidth(0)
+        lbl_t.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(lbl_t)
         lbl_s = CaptionLabel(h_sub, container)
         lbl_s.setWordWrap(True)
+        lbl_s.setMinimumWidth(0)
+        lbl_s.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(lbl_s)
 
         specs = self.manager.catalog(step=step_num)
@@ -353,9 +361,15 @@ class ModelManagerDialog(QDialog):
         g_lay.setContentsMargins(16, 14, 16, 16)
         g_lay.setSpacing(10)
 
-        g_lay.addWidget(StrongBodyLabel(title, group))
+        lbl_gt = StrongBodyLabel(title, group)
+        lbl_gt.setWordWrap(True)
+        lbl_gt.setMinimumWidth(0)
+        lbl_gt.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        g_lay.addWidget(lbl_gt)
         lbl_sub = CaptionLabel(subtitle, group)
         lbl_sub.setWordWrap(True)
+        lbl_sub.setMinimumWidth(0)
+        lbl_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         g_lay.addWidget(lbl_sub)
 
         for spec in specs:
@@ -369,14 +383,22 @@ class ModelManagerDialog(QDialog):
         lay.setSpacing(8)
 
         top = QHBoxLayout()
+        top.setSpacing(8)
         badge = " ★ Recommended" if spec.recommended else ""
-        top.addWidget(StrongBodyLabel(f"{spec.name}{badge}", card))
-        top.addStretch(1)
-        top.addWidget(CaptionLabel(f"{spec.engine}  •  ~{spec.size_mb} MB", card))
+        lbl_name = StrongBodyLabel(f"{spec.name}{badge}", card)
+        lbl_name.setWordWrap(True)
+        lbl_name.setMinimumWidth(0)
+        lbl_name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_meta = CaptionLabel(f"{spec.engine}  •  ~{spec.size_mb} MB", card)
+        lbl_meta.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        top.addWidget(lbl_name, 1)
+        top.addWidget(lbl_meta)
         lay.addLayout(top)
 
         lbl_desc = BodyLabel(spec.description, card)
         lbl_desc.setWordWrap(True)
+        lbl_desc.setMinimumWidth(0)
+        lbl_desc.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(lbl_desc)
 
         bar = ProgressBar(card)
@@ -388,16 +410,22 @@ class ModelManagerDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         lbl_status = CaptionLabel("Not installed", card)
+        lbl_status.setWordWrap(True)
+        lbl_status.setMinimumWidth(0)
+        lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         btn_active = PrimaryPushButton(FluentIcon.CHECKBOX, "Set Active", card)
+        btn_active.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_active.clicked.connect(lambda _=False, mid=spec.id: self._set_active(mid))
 
         btn_dl = PushButton(FluentIcon.DOWNLOAD, "Download", card)
+        btn_dl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_dl.setToolTip("Download or verify model weights (runs in background if dialog is closed)")
         btn_dl.installEventFilter(ToolTipFilter(btn_dl, 300, ToolTipPosition.TOP))
         btn_dl.clicked.connect(lambda _=False, mid=spec.id: self._start_or_cancel_download(mid))
 
         btn_del = PushButton(FluentIcon.DELETE, "Delete", card)
+        btn_del.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         btn_del.clicked.connect(lambda _=False, mid=spec.id: self._delete_model(mid))
 
         btn_row.addWidget(lbl_status, 1)
@@ -478,11 +506,9 @@ class ModelManagerDialog(QDialog):
             is_active_ready = bool(active and installed and not downloading)
             card.set_active_highlight(is_active_ready)
             if is_active_ready:
-                lbl_status.setStyleSheet(
-                    "color: #4ADE80; font-weight: 600;" if isDarkTheme() else "color: #15803D; font-weight: 600;"
-                )
+                lbl_status.setTextColor("#15803D", "#4ADE80")
             else:
-                lbl_status.setStyleSheet("")
+                lbl_status.setTextColor("#475569", "#CBD5E1")
 
             if downloading:
                 bar.setVisible(True)
@@ -492,8 +518,9 @@ class ModelManagerDialog(QDialog):
                     mb_done = last_prog.bytes_downloaded / (1024 * 1024)
                     mb_tot = max(0.01, last_prog.total_bytes / (1024 * 1024))
                     lbl_status.setText(
-                        f"Downloading {last_prog.file_name} ({last_prog.file_index}/{last_prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({last_prog.percent}%)"
+                        f"Downloading ({last_prog.file_index}/{last_prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({last_prog.percent}%)"
                     )
+                    lbl_status.setToolTip(last_prog.file_name)
                 else:
                     lbl_status.setText("Downloading in background...")
                 btn_dl.setIcon(FluentIcon.CLOSE)
@@ -603,8 +630,9 @@ class ModelManagerDialog(QDialog):
         mb_done = prog.bytes_downloaded / (1024 * 1024)
         mb_tot = max(0.01, prog.total_bytes / (1024 * 1024))
         lbl.setText(
-            f"Downloading {prog.file_name} ({prog.file_index}/{prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({prog.percent}%)"
+            f"Downloading ({prog.file_index}/{prog.total_files}) — {mb_done:.1f}/{mb_tot:.1f} MB ({prog.percent}%)"
         )
+        lbl.setToolTip(prog.file_name)
 
     def _on_download_finished(self, model_id: str) -> None:
         widgets = self._card_widgets.get(model_id)
