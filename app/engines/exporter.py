@@ -104,12 +104,25 @@ def _group_tokens_no_orphan(tokens: List[str], words_per_cue: int) -> List[str]:
 
 
 def calibrate_ass_fontsize(preview_font_px: int, font_family: str) -> int:
-    """Rule §3.6: Calibrate libass Fontsize by 1.33x for Leelawadee UI and 1.12x for Arial so export matches preview pixel-for-pixel."""
+    """Calibrate libass ASS Fontsize to match Qt QFont.setPixelSize() visually pixel-for-pixel.
+
+    Qt's setPixelSize() scales the em-square (UPM), whereas libass/VSFilter scales Fontsize
+    by (usWinAscent + usWinDescent). Khmer TTF fonts have tall stacked coeng/vowel metrics,
+    so each family needs its measured metric ratio to match the Studio preview 1:1.
+    """
     fam = (font_family or "").strip().lower()
-    if "leelawadee" in fam:
+    if "noto sans khmer" in fam or ("noto" in fam and "khmer" in fam):
+        factor = 1.90
+    elif "battambang" in fam:
+        factor = 1.58
+    elif "kantumruy" in fam:
+        factor = 1.53
+    elif "leelawadee" in fam:
         factor = 1.33
     elif fam == "arial":
         factor = 1.12
+    elif any(k in fam for k in ("khmer", "hanuman", "siemreap", "moul", "bokor", "daunpenh", "preahvihear", "suwannaphum")):
+        factor = 1.45
     else:
         factor = 1.0
     return max(12, int(round(float(preview_font_px) * factor)))
@@ -245,13 +258,18 @@ def generate_ass_subtitles(
     """Write Khmer-safe ASS subtitle file using Leelawadee UI, Spacing=0, calibrated Fontsize, and proportional Outline/Shadow."""
     out_ass_path.parent.mkdir(parents=True, exist_ok=True)
     font_family = caption_cfg.font_family or "Leelawadee UI"
-    # Force Leelawadee UI if Khmer text is present and current font isn't Khmer-safe
+    # Force Leelawadee UI only if Khmer text is present and current font isn't Khmer-safe
     any_khmer = any(is_khmer_text(s.translated_text or s.source_text) for s in segments)
-    if any_khmer and "leelawadee" not in font_family.lower() and "khmer" not in font_family.lower() and "noto" not in font_family.lower():
+    khmer_safe_tokens = (
+        "leelawadee", "khmer", "noto", "kantumruy", "battambang",
+        "hanuman", "siemreap", "moul", "bokor", "daunpenh", "preahvihear", "suwannaphum",
+    )
+    if any_khmer and not any(tok in font_family.lower() for tok in khmer_safe_tokens):
         font_family = "Leelawadee UI"
 
     cal_size = calibrate_ass_fontsize(caption_cfg.font_size, font_family)
-    outline, shadow = compute_proportional_outline_shadow(cal_size)
+    # Outline/shadow scale with visual preview font size (not inflated by tall Khmer TTF ascender ratios)
+    outline, shadow = compute_proportional_outline_shadow(int(round(caption_cfg.font_size * 1.25)))
     primary_ass = hex_to_ass_color(caption_cfg.primary_color_hex, caption_cfg.opacity)
     highlight_ass = hex_to_ass_color(caption_cfg.highlight_color_hex, caption_cfg.opacity)
     outline_ass = hex_to_ass_color(caption_cfg.outline_color_hex, caption_cfg.opacity)
@@ -281,7 +299,7 @@ def generate_ass_subtitles(
     if text_overlay_cfg is not None and text_overlay_cfg.enabled and text_overlay_cfg.text.strip():
         t_font = text_overlay_cfg.font_family or "Leelawadee UI"
         t_size = calibrate_ass_fontsize(text_overlay_cfg.font_size, t_font)
-        t_out, t_shad = compute_proportional_outline_shadow(t_size)
+        t_out, t_shad = compute_proportional_outline_shadow(int(round(text_overlay_cfg.font_size * 1.25)))
         t_prim = hex_to_ass_color(text_overlay_cfg.color_hex, text_overlay_cfg.opacity)
         t_ol = hex_to_ass_color(text_overlay_cfg.outline_color_hex, text_overlay_cfg.opacity)
         lines.append(
