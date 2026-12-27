@@ -357,7 +357,7 @@ def configure_logging(logs_dir: Path) -> Path:
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setFormatter(fmt)
         root_logger.addHandler(fh)
-        if sys.stdout is not None:
+        if sys.stdout is not None and getattr(sys.stdout, "name", "") != os.devnull:
             sh = logging.StreamHandler(sys.stdout)
             sh.setFormatter(fmt)
             root_logger.addHandler(sh)

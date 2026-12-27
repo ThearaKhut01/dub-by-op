@@ -291,14 +291,14 @@ class VocalSeparator:
         try:
             model.to(device)
             with torch.no_grad():
-                sources = apply_model(model, tensor.to(device), split=True, overlap=0.25)[0].cpu().numpy()
+                sources = apply_model(model, tensor.to(device), split=True, overlap=0.25, progress=False)[0].cpu().numpy()
         except Exception as exc:
             if device == "cuda" and is_cuda_runtime_error(exc):
                 logger.warning("HTDemucs CUDA OOM (%s); falling back to CPU.", exc)
                 device = "cpu"
                 model.to("cpu")
                 with torch.no_grad():
-                    sources = apply_model(model, tensor, split=True, overlap=0.25)[0].cpu().numpy()
+                    sources = apply_model(model, tensor, split=True, overlap=0.25, progress=False)[0].cpu().numpy()
             else:
                 raise
         finally:

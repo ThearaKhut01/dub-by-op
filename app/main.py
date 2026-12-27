@@ -1,12 +1,38 @@
 # app/main.py
-"""Dub by OP — PySide6-Fluent-Widgets (Windows 11 Fluent Design) entry point and crash logger."""
+"""Dub by OP — PySide6-Fluent-Widgets entry point and crash logger."""
 
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import traceback
 from pathlib import Path
+
+
+def _ensure_safe_stdio() -> None:
+    """Guarantee valid stdout/stderr/stdin in PyInstaller --windowed builds.
+
+    Without a console window on Windows, PyInstaller sets sys.stdout and sys.stderr
+    to None. Libraries such as tqdm, torch.hub, demucs, transformers, faster-whisper,
+    llama-cpp-python, and qfluentwidgets call .write()/.flush() on stdio streams and
+    would otherwise crash with: AttributeError: 'NoneType' object has no attribute 'write'.
+    """
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
+    if sys.stdin is None:
+        sys.stdin = open(os.devnull, "r", encoding="utf-8", errors="replace")
+    if getattr(sys, "__stdout__", None) is None:
+        sys.__stdout__ = sys.stdout
+    if getattr(sys, "__stderr__", None) is None:
+        sys.__stderr__ = sys.stderr
+    if getattr(sys, "__stdin__", None) is None:
+        sys.__stdin__ = sys.stdin
+
+
+_ensure_safe_stdio()
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
