@@ -84,6 +84,7 @@ class DubbingTableWidget(QWidget):
     playSegmentAudioRequested = Signal(int)
     segmentDeleted = Signal(int)
     segmentsModified = Signal()
+    segmentsUpdated = Signal()
     segmentSelected = Signal(int)
 
     def __init__(self, parent=None) -> None:
@@ -155,6 +156,29 @@ class DubbingTableWidget(QWidget):
     def set_segments(self, segments: List[DubSegment]) -> None:
         self._segments = segments
         self._rebuild_table()
+        self.segmentsUpdated.emit()
+
+    def refresh_row_time(self, row: int) -> None:
+        if not (0 <= row < len(self._segments)) or row >= self.table.rowCount():
+            return
+        seg = self._segments[row]
+        item = self.table.item(row, 1)
+        if item is not None:
+            self._populating = True
+            try:
+                item.setText(f"{seg.start:.2f}s → {seg.end:.2f}s")
+                item.setToolTip(
+                    f"Duration: {seg.duration:.2f}s | Gender source: {seg.gender_source} ({seg.gender_confidence:.0%})"
+                )
+            finally:
+                self._populating = False
+
+    def select_row(self, row: int) -> None:
+        if 0 <= row < self.table.rowCount():
+            self.table.selectRow(row)
+            item = self.table.item(row, 0)
+            if item is not None:
+                self.table.scrollToItem(item)
 
     def _rebuild_table(self) -> None:
         self._populating = True

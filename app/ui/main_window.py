@@ -99,6 +99,7 @@ from app.ui.model_manager_dialog import (
 )
 from app.ui.preview_widget import VideoPreviewCanvas
 from app.ui.providers_dialog import ProvidersDialog, WebGeminiAssistDialog
+from app.ui.timeline_widget import ModernTimelineWidget
 from app.ui.window_chrome import (
     FluentMessageDialog,
     apply_dark_titlebar,
@@ -399,6 +400,7 @@ class MainWindow(FluentWindow):
         self.preview_design = VideoPreviewCanvas("Dubbed Output Preview", interactive=False)
         self.preview_original.layerRectChanged.connect(self._on_canvas_layer_rect_changed)
         self.preview_original.timeScrubbed.connect(self._sync_preview_time)
+        self.preview_design.timeScrubbed.connect(self._sync_dubbed_preview_time)
 
         card_orig = self._wrap_card(self.preview_original)
         card_dub = self._wrap_card(self.preview_design)
@@ -418,6 +420,15 @@ class MainWindow(FluentWindow):
         self._workspace_resize_handle.resetRequested.connect(self._reset_studio_preview_height)
         ws_lay.addWidget(self._workspace_resize_handle)
 
+        # Modern Real-Time Multi-Track Timeline (Voice/Dub, Captions, Audio Waveform + Live Mix)
+        self.timeline = ModernTimelineWidget(custom_ffmpeg=self.settings.ffmpeg_custom_path, parent=workspace)
+        self.timeline.timeScrubbed.connect(self._on_timeline_scrubbed)
+        self.timeline.segmentSelected.connect(self._on_timeline_segment_selected)
+        self.timeline.segmentTimingChanged.connect(self._on_timeline_segment_timing_changed)
+        self.timeline.playSegmentRequested.connect(self._play_segment_audio)
+        self.timeline.liveMixStateChanged.connect(self._on_timeline_live_mix_state)
+        ws_lay.addWidget(self.timeline)
+
         # Dubbing Track card inside Studio (always retains full readable height; page scrolls when preview is tall)
         track_card = SimpleCardWidget(workspace)
         track_card.setMinimumHeight(320)
@@ -432,7 +443,8 @@ class MainWindow(FluentWindow):
         self.dubbing_table.generateSingleTTSRequested.connect(self._run_single_line_tts)
         self.dubbing_table.playSegmentAudioRequested.connect(self._play_segment_audio)
         self.dubbing_table.segmentSelected.connect(self._on_segment_selected)
-        self.dubbing_table.segmentsModified.connect(self._auto_save_project)
+        self.dubbing_table.segmentsModified.connect(self._on_segments_modified)
+        self.dubbing_table.segmentsUpdated.connect(self._sync_timeline_segments)
         track_lay.addWidget(self.dubbing_table, 1)
         ws_lay.addWidget(track_card, 1)
 
@@ -546,6 +558,8 @@ class MainWindow(FluentWindow):
             self.preview_original.stop_playback()
         if hasattr(self, "preview_design"):
             self.preview_design.stop_playback()
+        if hasattr(self, "timeline"):
+            self.timeline.stop_live_mix()
         if hasattr(self, "_audio_player"):
             self._audio_player.stop()
         if hasattr(self, "model_downloads") and self.model_downloads is not None:
@@ -588,6 +602,8 @@ class MainWindow(FluentWindow):
         self._refresh_readiness_badges()
         if hasattr(self, "_workspace_resize_handle"):
             self._workspace_resize_handle.update()
+        if hasattr(self, "timeline"):
+            self.timeline.refresh_theme()
         mode_name = "Dark" if isDarkTheme() else "Light"
 
         def _show_toast() -> None:
@@ -1325,15 +1341,58 @@ class MainWindow(FluentWindow):
         self._log(f"Uploaded sponsor PiP video -> {dest}")
 
     def _sync_preview_time(self, ts: float) -> None:
-        # Keep caption preview synced to segment at scrubbed timestamp on the Original Editor
+        # Keep caption preview & timeline playhead synced to scrubbed/playing timestamp
+        if hasattr(self, "timeline") and not self.timeline._live_mix_playing:
+            self.timeline.set_playhead(ts, follow=True)
         for seg in self.project.segments:
             if seg.start <= ts <= seg.end:
                 self.preview_original.set_sample_caption(seg.translated_text or seg.source_text)
                 break
 
+    def _sync_dubbed_preview_time(self, ts: float) -> None:
+        if hasattr(self, "timeline") and not self.timeline._live_mix_playing:
+            self.timeline.set_playhead(ts, follow=True)
+
+    def _sync_timeline_segments(self) -> None:
+        if hasattr(self, "timeline"):
+            self.timeline.set_segments(self.project.segments)
+
+    def _on_segments_modified(self) -> None:
+        self._sync_timeline_segments()
+        self._auto_save_project()
+
+    def _on_timeline_scrubbed(self, ts: float) -> None:
+        # Update caption preview and seek video previews (skip re-seeking if Live Mix is driving playback)
+        for seg in self.project.segments:
+            if seg.start <= ts <= seg.end:
+                self.preview_original.set_sample_caption(seg.translated_text or seg.source_text)
+                break
+        if not self.timeline._live_mix_playing:
+            self.preview_original.seek_to(ts)
+            if self.project.dubbed_video and Path(self.project.dubbed_video).exists():
+                self.preview_design.seek_to(ts)
+
+    def _on_timeline_segment_selected(self, row: int) -> None:
+        self.dubbing_table.select_row(row)
+        self._on_segment_selected(row)
+
+    def _on_timeline_segment_timing_changed(self, row: int) -> None:
+        self.dubbing_table.refresh_row_time(row)
+        self._auto_save_project()
+
+    def _on_timeline_live_mix_state(self, playing: bool, start_ts: float) -> None:
+        if playing:
+            self.preview_design.stop_playback()
+            self._audio_player.stop()
+            self.preview_original.play_from(start_ts, muted=True)
+        else:
+            self.preview_original.stop_playback()
+
     def _on_segment_selected(self, row: int) -> None:
         if 0 <= row < len(self.project.segments):
             seg = self.project.segments[row]
+            if hasattr(self, "timeline"):
+                self.timeline.set_selected_segment(row)
             self.preview_original.set_sample_caption(seg.translated_text or seg.source_text)
             self.preview_original.seek_to(seg.start)
             if self.project.dubbed_video and Path(self.project.dubbed_video).exists():
@@ -1363,6 +1422,8 @@ class MainWindow(FluentWindow):
         self.progress_bar.setValue(0)
         self.preview_original.clear_video()
         self.preview_design.clear_video()
+        if hasattr(self, "timeline"):
+            self.timeline.clear_media()
         self.dubbing_table.set_segments([])
         self._log("Started new import session.")
         self._import_video()
@@ -1401,6 +1462,12 @@ class MainWindow(FluentWindow):
             self.preview_original.load_video(path, info.width, info.height, info.duration)
             self.preview_original.apply_design(self.project.design)
             self.preview_design.clear_video()
+            if hasattr(self, "timeline"):
+                self.timeline.set_media(
+                    duration=info.duration,
+                    bgm_path=self.project.bgm_wav or None,
+                    fallback_audio_path=self.project.extracted_audio or path,
+                )
             self.dubbing_table.set_segments([])
             self._log(f"Imported video: {path} ({info.width}x{info.height}, {info.fps:.2f}fps, {info.duration:.2f}s)")
         except Exception as exc:
@@ -1439,9 +1506,17 @@ class MainWindow(FluentWindow):
             )
             self.preview_original.load_video(loaded.source_video, loaded.width, loaded.height, loaded.duration)
             self.preview_original.apply_design(loaded.design)
+            if hasattr(self, "timeline"):
+                self.timeline.set_media(
+                    duration=loaded.duration,
+                    bgm_path=loaded.bgm_wav or None,
+                    fallback_audio_path=loaded.extracted_audio or loaded.source_video,
+                )
         else:
             self.lbl_video_name.setText(loaded.name or "No video loaded")
             self.preview_original.clear_video()
+            if hasattr(self, "timeline"):
+                self.timeline.clear_media()
 
         if loaded.dubbed_video and Path(loaded.dubbed_video).exists():
             try:
@@ -1491,6 +1566,8 @@ class MainWindow(FluentWindow):
         self.progress_bar.setValue(0)
         self.preview_original.clear_video()
         self.preview_design.clear_video()
+        if hasattr(self, "timeline"):
+            self.timeline.clear_media()
         self.dubbing_table.set_segments([])
 
     def _open_saved_project_picker(self) -> None:
@@ -2611,6 +2688,8 @@ class MainWindow(FluentWindow):
                 self.preview_original.stop_playback()
             if hasattr(self, "preview_design"):
                 self.preview_design.stop_playback()
+            if hasattr(self, "timeline"):
+                self.timeline.stop_live_mix()
             if hasattr(self, "_audio_player"):
                 self._audio_player.stop()
             event.ignore()

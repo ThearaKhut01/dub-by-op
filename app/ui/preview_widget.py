@@ -565,7 +565,19 @@ class VideoPreviewCanvas(QWidget):
         self._playing = False
         if hasattr(self, "btn_play"):
             self.btn_play.setIcon(FluentIcon.PLAY)
+        self._media_audio.setMuted(False)
         self._media_player.pause()
+
+    def play_from(self, timestamp_s: float, muted: bool = False) -> None:
+        if not self._video_path or self._duration <= 0:
+            return
+        self._playing = True
+        self.btn_play.setIcon(FluentIcon.PAUSE)
+        self._media_audio.setMuted(bool(muted))
+        ts = max(0.0, min(self._duration, float(timestamp_s)))
+        self._current_ts = ts
+        self._media_player.setPosition(int(ts * 1000))
+        self._media_player.play()
 
     def _on_playback_state_changed(self, state) -> None:
         if state == QMediaPlayer.PlaybackState.StoppedState and self._playing:
