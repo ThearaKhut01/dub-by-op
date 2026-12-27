@@ -410,9 +410,9 @@ class MainWindow(FluentWindow):
         top_lay.addWidget(self._build_design_brand_bar())
         ws_lay.addWidget(self._studio_top_area)
 
-        # Subtle Fluent drag handle (up shrinks preview, down enlarges preview + activates main page scroll)
+        # Subtle Fluent drag handle (up stops cleanly above scrubber bar, down enlarges preview + activates main page scroll)
         self._workspace_resize_handle = _WorkspaceResizeHandle(
-            self._studio_top_area, min_height=380, max_height=1100, parent=workspace
+            self._studio_top_area, min_height=510, max_height=1100, parent=workspace
         )
         self._workspace_resize_handle.heightChanged.connect(self._on_studio_preview_resized)
         self._workspace_resize_handle.resetRequested.connect(self._reset_studio_preview_height)
@@ -567,11 +567,11 @@ class MainWindow(FluentWindow):
         super().switchTo(interface)
 
     def _on_studio_preview_resized(self, new_height: int) -> None:
-        self._studio_top_area.setFixedHeight(int(new_height))
+        self._studio_top_area.setFixedHeight(max(510, min(1100, int(new_height))))
 
     def _reset_studio_preview_height(self) -> None:
         vp_h = self._studio_scroll.viewport().height() if hasattr(self, "_studio_scroll") else 880
-        default_h = max(420, min(600, int(vp_h * 0.58)))
+        default_h = max(510, min(600, int(vp_h * 0.58)))
         self._studio_top_area.setFixedHeight(default_h)
 
     def _toggle_theme(self) -> None:
