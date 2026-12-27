@@ -5,6 +5,7 @@ with drag/trim clips, snapping, zoom/scroll, live playhead sync, and pre-export 
 from __future__ import annotations
 
 import logging
+import math
 import subprocess
 import tempfile
 from pathlib import Path
@@ -247,6 +248,7 @@ class _TimelineCanvas(QWidget):
         self._duration: float = 0.0
         self._playhead: float = 0.0
         self._px_per_sec: float = 64.0
+        self._min_canvas_w: int = 680
         self._segments: List[DubSegment] = []
         self._waveform: np.ndarray = np.zeros(0, dtype=np.float32)
         self._selected_idx: int = -1
@@ -319,9 +321,17 @@ class _TimelineCanvas(QWidget):
     def playhead_x(self) -> float:
         return self._t_to_x(self._playhead)
 
+    def set_min_canvas_width(self, min_w: int) -> None:
+        mw = max(320, int(min_w))
+        if self._min_canvas_w != mw:
+            self._min_canvas_w = mw
+            self._update_canvas_width()
+            self.update()
+
     def _update_canvas_width(self) -> None:
         dur = self._effective_duration()
-        w = max(680, int(round(24.0 + dur * self._px_per_sec + 40.0)))
+        content_w = int(round(24.0 + dur * self._px_per_sec + 24.0))
+        w = max(self._min_canvas_w, content_w)
         self.setFixedWidth(w)
 
     def _clip_rect(self, seg: DubSegment, y: float = TRACK_VOICE_Y, h: float = TRACK_VOICE_H) -> QRectF:
@@ -647,14 +657,16 @@ class _TimelineCanvas(QWidget):
             p.drawEllipse(QPointF(vr.left() + 9.0, vr.top() + 12.0), 3.5, 3.5)
 
             # Clip header (#index + duration) & Khmer text
-            if vr.width() >= 34:
+            if vr.width() >= 38:
                 p.setPen(QColor("#FFFFFF"))
                 p.setFont(meta_font)
                 hdr_txt = f"#{idx + 1} · {max(0.0, seg.end - seg.start):.1f}s"
+                avail_hdr = int(max(12, vr.width() - 22))
+                elided_hdr = p.fontMetrics().elidedText(hdr_txt, Qt.TextElideMode.ElideRight, avail_hdr)
                 p.drawText(
-                    QRectF(vr.left() + 17, vr.top() + 2, vr.width() - 22, 18),
+                    QRectF(vr.left() + 17, vr.top() + 2, avail_hdr, 18),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    hdr_txt,
+                    elided_hdr,
                 )
                 label_txt = (seg.translated_text or seg.source_text or "").strip()
                 if label_txt:
@@ -781,7 +793,7 @@ class ModernTimelineWidget(SimpleCardWidget):
         btn_zoom_out.clicked.connect(lambda: self._step_zoom(-1))
 
         self.sld_zoom = Slider(Qt.Orientation.Horizontal, self)
-        self.sld_zoom.setRange(18, 240)
+        self.sld_zoom.setRange(28, 240)
         self.sld_zoom.setValue(64)
         self.sld_zoom.setFixedWidth(100)
         self.sld_zoom.valueChanged.connect(self._on_zoom_changed)
@@ -846,6 +858,27 @@ class ModernTimelineWidget(SimpleCardWidget):
         self.btn_snap.setText("Snap: On" if checked else "Snap: Off")
         self.canvas.set_snap_enabled(checked)
 
+    def _update_zoom_bounds(self) -> None:
+        """Keep zoom-out cleanly limited to 'fit full timeline width' (min 28 px/s) with zero right-side empty gap."""
+        vp_w = max(400, self._scroll.viewport().width())
+        self.canvas.set_min_canvas_width(vp_w)
+        dur = self.canvas._effective_duration()
+        # Fit duration across viewport cleanly (clamped to [28, 120] px/s)
+        fit_min = int(math.ceil(max(28.0, (vp_w - 48.0) / max(1.0, dur))))
+        min_zoom = max(28, min(120, fit_min))
+        max_zoom = max(240, min_zoom + 120)
+        cur_val = self.sld_zoom.value()
+        self.sld_zoom.setRange(min_zoom, max_zoom)
+        clamped = max(min_zoom, min(max_zoom, cur_val))
+        self.sld_zoom.setValue(clamped)
+        if hasattr(self.sld_zoom, "_adjustHandlePos"):
+            self.sld_zoom._adjustHandlePos()
+        self.canvas.set_px_per_sec(float(clamped))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_zoom_bounds()
+
     def _on_zoom_changed(self, value: int) -> None:
         self.canvas.set_px_per_sec(float(value))
 
@@ -875,6 +908,7 @@ class ModernTimelineWidget(SimpleCardWidget):
         self._fallback_audio_path = fallback_audio_path
         self._mix_dirty = True
         self.canvas.set_duration(self._duration)
+        self._update_zoom_bounds()
         self._update_time_label(self.canvas._playhead)
 
         wave_src = bgm_path if (bgm_path and Path(bgm_path).exists()) else fallback_audio_path
@@ -893,12 +927,14 @@ class ModernTimelineWidget(SimpleCardWidget):
         self.canvas.set_duration(0.0)
         self.canvas.set_segments([])
         self.canvas.set_waveform(np.zeros(0, dtype=np.float32))
+        self._update_zoom_bounds()
         self._update_time_label(0.0)
 
     def set_segments(self, segments: List[DubSegment]) -> None:
         self._segments = segments
         self._mix_dirty = True
         self.canvas.set_segments(segments)
+        self._update_zoom_bounds()
 
     def set_selected_segment(self, idx: int) -> None:
         self.canvas.set_selected_index(idx)
