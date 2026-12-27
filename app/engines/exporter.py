@@ -533,7 +533,7 @@ def build_export_filter_graph(
     else:
         filters.append("[dub_voice]anull[a_pre_norm]")
 
-    filters.append(f"[a_pre_norm]loudnorm=I={loudnorm_target_lufs:.1f}:TP=-1.5:LRA=11[a_out]")
+    filters.append(f"[a_pre_norm]loudnorm=I={loudnorm_target_lufs:.1f}:TP=-1.5:LRA=11,aresample=48000[a_out]")
 
     return ExportFilterPlan(
         input_args=input_args,
@@ -634,6 +634,8 @@ class VideoExporter:
                 *self._encoder_flags(enc),
                 "-c:a",
                 "aac",
+                "-ar",
+                "48000",
                 "-b:a",
                 "192k",
                 "-movflags",

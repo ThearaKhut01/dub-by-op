@@ -51,16 +51,19 @@ except Exception:
     _EDGE_WSS_HEADERS = None
     _EDGE_SSL_CTX = None
 
-# Rule §3.5: Silence trim filter applied before caching clips
-SILENCE_TRIM_FILTER = (
-    "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB:"
-    "stop_periods=-1:stop_duration=0.05:stop_threshold=-45dB"
-)
+# Conservative, onset-preserving trim constants (never use aggressive -45dB start silenceremove!)
+TTS_CACHE_VERSION = "v2_raw"
+TRIM_ONSET_PEAK_DB = -55.0   # Sensitive peak threshold catches quiet Khmer aspiration (/kʰ/, /pʰ/, /tʰ/, /s/, /p/)
+TRIM_OFFSET_PEAK_DB = -50.0  # Conservative tail threshold preserves final Khmer consonants / glottal stops
+TRIM_LEAD_PAD_MS = 60        # >= 50ms leading audio preserved before first detected speech sample
+TRIM_TRAIL_PAD_MS = 80       # Safe trailing audio margin after last detected speech sample
+TRIM_FADE_IN_MS = 5          # Subtle 5ms fade-in strictly on the leading pad edge (zero click, never touches consonant)
+TRIM_FADE_OUT_MS = 10        # Subtle 10ms fade-out strictly on the trailing pad edge
 
-# Rule §3.5: Batch silence-split constants
-SPLIT_THRESHOLD_DB = -42.0
+# Batch silence-split constants (preserves >= 50ms leading pad; never re-trimmed downstream)
+SPLIT_THRESHOLD_DB = -48.0
 SPLIT_MIN_SILENCE_SEC = 0.40
-SPLIT_PAD_MS = 25
+SPLIT_PAD_MS = 60
 SPLIT_MIN_PEAK_INT16 = 100
 MIN_SUCCESS_RATE = 0.95
 
@@ -157,11 +160,82 @@ def build_atempo_filter_chain(speed: float) -> str:
     return f"atempo={s:.3f}"
 
 
-def compute_tts_cache_key(voice_id: str, text: str, speed: float = 1.0) -> str:
-    """SHA-256 cache key over voice_id, normalized text, and applied speed."""
+def compute_tts_cache_key(
+    voice_id: str,
+    text: str,
+    speed: float = 1.0,
+    cache_version: str = TTS_CACHE_VERSION,
+) -> str:
+    """Versioned SHA-256 cache key over pipeline version, voice_id, normalized text, and speed."""
     norm = re.sub(r"\s+", " ", (text or "").strip())
-    raw = f"{voice_id}|{norm}|{speed:.3f}".encode("utf-8")
+    raw = f"{cache_version}|{voice_id}|{norm}|{speed:.3f}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def trim_audio_preserve_onset(
+    samples: np.ndarray,
+    sample_rate: int = 44100,
+    onset_peak_db: float = TRIM_ONSET_PEAK_DB,
+    offset_peak_db: float = TRIM_OFFSET_PEAK_DB,
+    lead_pad_ms: int = TRIM_LEAD_PAD_MS,
+    trail_pad_ms: int = TRIM_TRAIL_PAD_MS,
+    fade_in_ms: int = TRIM_FADE_IN_MS,
+    fade_out_ms: int = TRIM_FADE_OUT_MS,
+) -> np.ndarray:
+    """Single-pass, onset-preserving boundary trim for Khmer & multilingual speech.
+
+    Detects the earliest speech sample using a sensitive peak threshold (-55 dB default) and
+    rewinds by at least `lead_pad_ms` (60 ms default) so voiceless/aspirated Khmer initial
+    consonants (/kʰ/, /pʰ/, /tʰ/, /cʰ/, /s/, /p/) and breath attacks are never clipped.
+    Also preserves `trail_pad_ms` (80 ms default) after the final audible sample.
+    """
+    if samples.ndim > 1:
+        mono = np.mean(samples, axis=1)
+    else:
+        mono = samples
+
+    if np.issubdtype(mono.dtype, np.integer):
+        f32 = mono.astype(np.float32) / 32768.0
+    else:
+        f32 = mono.astype(np.float32, copy=True)
+
+    if f32.size == 0 or sample_rate <= 0:
+        return f32
+
+    abs_s = np.abs(f32)
+    onset_lin = 10.0 ** (onset_peak_db / 20.0)
+    offset_lin = 10.0 ** (offset_peak_db / 20.0)
+
+    onset_hits = np.nonzero(abs_s >= onset_lin)[0]
+    if onset_hits.size == 0:
+        return f32
+
+    first_speech = int(onset_hits[0])
+    offset_hits = np.nonzero(abs_s >= offset_lin)[0]
+    last_speech = int(offset_hits[-1]) if offset_hits.size > 0 else int(onset_hits[-1])
+
+    lead_samples = int(round((max(50, int(lead_pad_ms)) / 1000.0) * sample_rate))
+    trail_samples = int(round((max(50, int(trail_pad_ms)) / 1000.0) * sample_rate))
+
+    start_idx = max(0, first_speech - lead_samples)
+    end_idx = min(len(f32), last_speech + 1 + trail_samples)
+    if end_idx <= start_idx:
+        return f32
+
+    trimmed = f32[start_idx:end_idx].copy()
+
+    # Apply tiny fade-in ONLY within the quiet pre-roll margin (never touches detected speech)
+    available_lead = first_speech - start_idx
+    fade_in_n = min(int(round((fade_in_ms / 1000.0) * sample_rate)), max(0, available_lead // 2), len(trimmed))
+    if fade_in_n > 1:
+        trimmed[:fade_in_n] *= np.linspace(0.0, 1.0, fade_in_n, dtype=np.float32)
+
+    available_trail = end_idx - (last_speech + 1)
+    fade_out_n = min(int(round((fade_out_ms / 1000.0) * sample_rate)), max(0, available_trail // 2), len(trimmed))
+    if fade_out_n > 1:
+        trimmed[-fade_out_n:] *= np.linspace(1.0, 0.0, fade_out_n, dtype=np.float32)
+
+    return trimmed
 
 
 def join_khmer_batch_lines(lines: Sequence[str]) -> str:
@@ -250,7 +324,7 @@ def split_wav_on_silence(
     pad_ms: int = SPLIT_PAD_MS,
     min_peak_int16: int = SPLIT_MIN_PEAK_INT16,
 ) -> List[np.ndarray]:
-    """Rule §3.5: Split 44.1 kHz WAV on silence (-42 dB, >=0.40s, +25ms pad, peak>=100)."""
+    """Split 44.1 kHz WAV on silence (-48 dB default, >=0.40s, +60ms leading/trailing pad, peak>=100)."""
     if samples.ndim > 1:
         mono = np.mean(samples, axis=1)
     else:
@@ -543,58 +617,80 @@ class EdgeTTSEngine:
         src_audio: Path,
         out_mp3: Path,
         slot_duration: float,
+        already_trimmed: bool = False,
     ) -> float:
-        """Trim leading/trailing silence (SILENCE_TRIM_FILTER) and apply local FFmpeg atempo fitting."""
+        """Decode source audio once, apply a single conservative onset-preserving trim (unless
+        already cleanly padded by batch splitting), apply local FFmpeg atempo once, and encode MP3."""
         ffmpeg = self._ffmpeg()
-        trimmed_tmp = out_mp3.with_suffix(".trim.wav")
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(src_audio),
-                "-af",
-                SILENCE_TRIM_FILTER,
-                "-ar",
-                "44100",
-                "-ac",
-                "1",
-                str(trimmed_tmp),
-            ],
-            check=True,
-            creationflags=CREATE_NO_WINDOW,
-        )
-
-        audible, raw_dur = self._check_audible(trimmed_tmp)
-        if not audible:
-            trimmed_tmp.unlink(missing_ok=True)
-            raise RuntimeError("Trimmed TTS clip is silent or empty.")
-
-        speed = compute_atempo_speed(raw_dur, slot_duration, self.base_speed, self.max_speed)
-        af = build_atempo_filter_chain(speed)
+        work_wav = out_mp3.with_suffix(".work.wav")
         out_mp3.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                ffmpeg,
-                "-y",
-                "-v",
-                "error",
-                "-i",
-                str(trimmed_tmp),
-                "-af",
-                af,
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "128k",
-                str(out_mp3),
-            ],
-            check=True,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        trimmed_tmp.unlink(missing_ok=True)
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(src_audio),
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "1",
+                    str(work_wav),
+                ],
+                check=True,
+                creationflags=CREATE_NO_WINDOW,
+            )
+
+            samples, sr = sf.read(str(work_wav), dtype="float32")
+            if samples.ndim > 1:
+                samples = np.mean(samples, axis=1).astype(np.float32)
+
+            if not already_trimmed:
+                samples = trim_audio_preserve_onset(
+                    samples,
+                    sample_rate=sr,
+                    onset_peak_db=TRIM_ONSET_PEAK_DB,
+                    offset_peak_db=TRIM_OFFSET_PEAK_DB,
+                    lead_pad_ms=TRIM_LEAD_PAD_MS,
+                    trail_pad_ms=TRIM_TRAIL_PAD_MS,
+                )
+                sf.write(str(work_wav), samples, sr, subtype="PCM_16")
+
+            peak_int16 = float(np.max(np.abs(samples))) * 32767.0 if samples.size > 0 else 0.0
+            raw_dur = float(len(samples)) / float(sr) if sr > 0 else 0.0
+            if peak_int16 < SPLIT_MIN_PEAK_INT16 or raw_dur <= 0.02:
+                raise RuntimeError("Trimmed TTS clip is silent or empty.")
+
+            speed = compute_atempo_speed(raw_dur, slot_duration, self.base_speed, self.max_speed)
+            af = build_atempo_filter_chain(speed)
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(work_wav),
+                    "-af",
+                    af,
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "128k",
+                    str(out_mp3),
+                ],
+                check=True,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        finally:
+            work_wav.unlink(missing_ok=True)
+
         final_info = probe_media(str(out_mp3), custom_ffmpeg=self.custom_ffmpeg)
         return float(final_info.duration)
 
@@ -604,14 +700,15 @@ class EdgeTTSEngine:
         lock: StrictVoiceLock,
         out_mp3: Path,
     ) -> Tuple[Path, float]:
-        """Synthesize 1 segment using its immutable StrictVoiceLock and SHA-256 trimmed clip cache."""
+        """Synthesize 1 segment using its immutable StrictVoiceLock, preserving the exact unmodified
+        Edge-TTS MP3 bytes in the versioned SHA-256 cache before single-pass trim + atempo fitting."""
         text = (seg.translated_text or seg.source_text or "").strip()
         if not text:
             raise ValueError(f"Segment {seg.id} has empty text.")
 
         lock.assert_matches(lock.voice_id, lock.gender)
 
-        # Check raw trimmed cache by SHA-256 (voice + text)
+        # Versioned cache key storing the ORIGINAL, UNMODIFIED Edge-TTS MP3 bytes
         raw_cache_key = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
         cached_raw_mp3 = self.cache_dir / f"{raw_cache_key}.mp3"
 
@@ -622,37 +719,17 @@ class EdgeTTSEngine:
 
         if not cached_raw_mp3.exists():
             audio_bytes = await self.client.synthesize_bytes(text, lock)
-            tmp_dl = out_mp3.with_suffix(".raw.mp3")
+            tmp_dl = self.cache_dir / f"{raw_cache_key}.{uuid.uuid4().hex[:6]}.raw.mp3"
             tmp_dl.parent.mkdir(parents=True, exist_ok=True)
             tmp_dl.write_bytes(audio_bytes)
             audible, _ = self._check_audible(tmp_dl)
             if not audible:
                 tmp_dl.unlink(missing_ok=True)
                 raise RuntimeError("Downloaded Edge TTS MP3 failed audible content check.")
-            # Save trimmed base clip into SHA-256 cache
-            ffmpeg = self._ffmpeg()
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(tmp_dl),
-                    "-af",
-                    SILENCE_TRIM_FILTER,
-                    "-c:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "128k",
-                    str(cached_raw_mp3),
-                ],
-                check=True,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            tmp_dl.unlink(missing_ok=True)
+            # Preserve exact unmodified Edge-TTS MP3 bytes atomically into cache (never trimmed/re-encoded!)
+            tmp_dl.replace(cached_raw_mp3)
 
-        final_dur = self._trim_and_fit_to_mp3(cached_raw_mp3, out_mp3, seg.duration)
+        final_dur = self._trim_and_fit_to_mp3(cached_raw_mp3, out_mp3, seg.duration, already_trimmed=False)
         return out_mp3, final_dur
 
     async def _synthesize_batch_with_fallback(
@@ -721,19 +798,15 @@ class EdgeTTSEngine:
                 batch_wav.unlink(missing_ok=True)
                 return await self._fallback_sequential(batch, run_dir)
 
-            # Match! Trim, speed-fit, and write each split clip into isolated per-job file + cache
+            # Match! Speed-fit once WITHOUT stripping the splitter's >=50ms leading/trailing padding,
+            # and never pollute the raw speed=1.0 cache with speed-adjusted split clips.
             for seg, lock, clip_arr in zip(batch.segments, batch.locks, clips):
                 lock.assert_matches(batch.voice_id, batch.gender)
                 out_path = run_dir / f"seg_{seg.index + 1:04d}_{lock.gender}.mp3"
                 seg_wav = out_path.with_suffix(".split.wav")
                 sf.write(str(seg_wav), clip_arr, sr, subtype="PCM_16")
                 try:
-                    dur = self._trim_and_fit_to_mp3(seg_wav, out_path, seg.duration)
-                    # Populate cache for future single-line regeneration
-                    text = (seg.translated_text or seg.source_text or "").strip()
-                    cache_file = self.cache_dir / f"{compute_tts_cache_key(lock.voice_id, text, 1.0)}.mp3"
-                    if not cache_file.exists():
-                        shutil.copy2(out_path, cache_file)
+                    dur = self._trim_and_fit_to_mp3(seg_wav, out_path, seg.duration, already_trimmed=True)
                     results.append((seg, out_path, dur, ""))
                 finally:
                     seg_wav.unlink(missing_ok=True)
