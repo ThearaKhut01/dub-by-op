@@ -8,8 +8,8 @@ import os
 import threading
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtCore import QObject, QRectF, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -52,6 +52,38 @@ def _apply_fluent_dialog_surface(dialog: QDialog) -> None:
     dialog.setPalette(pal)
     dialog.setAutoFillBackground(True)
     apply_dark_titlebar(dialog)
+
+
+class _ModelCardWidget(CardWidget):
+    """Fluent CardWidget with a crisp antialiased green border when the model is active."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._active_highlight = False
+
+    def is_active_highlight(self) -> bool:
+        return self._active_highlight
+
+    def set_active_highlight(self, active: bool) -> None:
+        flag = bool(active)
+        if self._active_highlight != flag:
+            self._active_highlight = flag
+            self.update()
+
+    def paintEvent(self, e) -> None:
+        super().paintEvent(e)
+        if not self._active_highlight:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = isDarkTheme()
+        tint = QColor(34, 197, 94, 18) if dark else QColor(22, 163, 74, 16)
+        border = QColor("#22C55E") if dark else QColor("#16A34A")
+        r = float(self.borderRadius)
+        rect = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        painter.setBrush(tint)
+        painter.setPen(QPen(border, 2.0))
+        painter.drawRoundedRect(rect, r, r)
 
 
 def missing_optional_packages(spec: ModelSpec) -> List[str]:
@@ -330,8 +362,8 @@ class ModelManagerDialog(QDialog):
             g_lay.addWidget(self._create_model_card(spec))
         return group
 
-    def _create_model_card(self, spec: ModelSpec) -> CardWidget:
-        card = CardWidget(self)
+    def _create_model_card(self, spec: ModelSpec) -> _ModelCardWidget:
+        card = _ModelCardWidget(self)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(8)
@@ -375,6 +407,7 @@ class ModelManagerDialog(QDialog):
         lay.addLayout(btn_row)
 
         self._card_widgets[spec.id] = {
+            "card": card,
             "status": lbl_status,
             "bar": bar,
             "dl": btn_dl,
@@ -435,11 +468,21 @@ class ModelManagerDialog(QDialog):
             downloading = self.coordinator.is_downloading(spec.id)
             missing_pkgs = missing_optional_packages(spec)
 
+            card: _ModelCardWidget = widgets["card"]  # type: ignore
             lbl_status: CaptionLabel = widgets["status"]  # type: ignore
             bar: ProgressBar = widgets["bar"]  # type: ignore
             btn_dl: PushButton = widgets["dl"]  # type: ignore
             btn_active: PrimaryPushButton = widgets["active"]  # type: ignore
             btn_del: PushButton = widgets["del"]  # type: ignore
+
+            is_active_ready = bool(active and installed and not downloading)
+            card.set_active_highlight(is_active_ready)
+            if is_active_ready:
+                lbl_status.setStyleSheet(
+                    "color: #4ADE80; font-weight: 600;" if isDarkTheme() else "color: #15803D; font-weight: 600;"
+                )
+            else:
+                lbl_status.setStyleSheet("")
 
             if downloading:
                 bar.setVisible(True)
