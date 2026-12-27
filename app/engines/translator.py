@@ -367,10 +367,24 @@ class TranslationEngine:
                 choices = resp.get("choices") or []
                 if not choices:
                     raise ValueError(f"Local Web API returned empty choices: {resp}")
+                slot_used = str(resp.get("slot_id") or "auto")
                 raw_text = str(choices[0].get("message", {}).get("content", ""))
-                return _extract_json_array(raw_text, len(lines))
+                parsed = _extract_json_array(raw_text, len(lines))
+                self.key_pool.record_event(
+                    "local_web_api",
+                    slot_used,
+                    f"200 OK ({len(parsed)} lines translated)",
+                    "ok",
+                )
+                return parsed
             except ProviderHTTPError as exc:
                 last_err = exc
+                self.key_pool.record_event(
+                    "local_web_api",
+                    "pool",
+                    f"HTTP {exc.status_code} (attempt {attempt + 1}/3): {str(exc)[:80]}",
+                    "error",
+                )
                 if exc.status_code == 401:
                     raise RuntimeError(
                         "Your Local Web Gemini session expired (HTTP 401). "
@@ -392,6 +406,12 @@ class TranslationEngine:
                 raise
             except ValueError as exc:
                 last_err = exc
+                self.key_pool.record_event(
+                    "local_web_api",
+                    "pool",
+                    f"Format retry ({attempt + 1}/3): {str(exc)[:80]}",
+                    "error",
+                )
                 if attempt < 2:
                     logger.warning("Local Web API returned unexpected format (%s); retrying (%d/3)...", exc, attempt + 1)
                     time.sleep(0.5)
@@ -449,6 +469,12 @@ class TranslationEngine:
                     last_err = exc
                     if exc.code in (429, 500, 502, 503, 504):
                         logger.warning("Google Translate mirror (%s) returned HTTP %d; trying next mirror.", mode, exc.code)
+                        self.key_pool.record_event(
+                            "google_translate",
+                            f"mirror:{mode}",
+                            f"HTTP {exc.code} -> failover to next mirror",
+                            "error",
+                        )
                         continue
                     raise
                 except Exception as exc:
@@ -504,6 +530,7 @@ class TranslationEngine:
             buf_chars += len(line) + 1
         if buf:
             out.extend(_translate_chunk(buf))
+        self.key_pool.record_event("google_translate", "free", f"200 OK ({len(out)} lines translated)", "ok")
         return out
 
     def _translate_offline_qwen(
@@ -551,7 +578,9 @@ class TranslationEngine:
             max_tokens=2048,
         )
         raw = resp["choices"][0]["message"]["content"]
-        return _extract_json_array(raw, len(lines))
+        parsed = _extract_json_array(raw, len(lines))
+        self.key_pool.record_event("offline_qwen3", gguf_path.name, f"OK ({len(parsed)} lines offline)", "ok")
+        return parsed
 
     def translate_batch(
         self,

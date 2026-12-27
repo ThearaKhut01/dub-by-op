@@ -294,24 +294,49 @@ class ProvidersDialog(QDialog):
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(10)
 
-        lay.addWidget(SubtitleLabel("Live Monitor — Key Cooldowns & Failover Events", page))
+        hdr = QHBoxLayout()
+        hdr.addWidget(SubtitleLabel("Live Monitor — Slots, Keys & Failover Events", page))
+        hdr.addStretch(1)
+        btn_clear = PushButton(FluentIcon.DELETE, "Clear Events", page)
+        btn_clear.setFixedHeight(28)
+        btn_clear.clicked.connect(self._clear_monitor_events)
+        hdr.addWidget(btn_clear)
+        lay.addLayout(hdr)
+
+        self.lbl_monitor_summary = CaptionLabel("Live refresh every 1.5s...", page)
+        lay.addWidget(self.lbl_monitor_summary)
 
         self.tbl_health = TableWidget(page)
         self.tbl_health.setColumnCount(5)
         self.tbl_health.setRowCount(0)
         self.tbl_health.setBorderVisible(True)
         self.tbl_health.setBorderRadius(8)
-        self.tbl_health.setHorizontalHeaderLabels(["Provider", "Key", "Status", "Cooldown", "OK / Err"])
+        self.tbl_health.setHorizontalHeaderLabels(["Provider", "Slot / Key", "Status", "Cooldown", "OK / Err"])
         self.tbl_health.verticalHeader().setVisible(False)
-        self.tbl_health.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tbl_health.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.tbl_health.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_health.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.tbl_health.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.tbl_health.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_health.setColumnWidth(0, 118)
+        self.tbl_health.setColumnWidth(2, 110)
+        self.tbl_health.setColumnWidth(3, 82)
+        self.tbl_health.setColumnWidth(4, 78)
         lay.addWidget(self.tbl_health, 1)
 
         self.txt_events = TextEdit(page)
         self.txt_events.setReadOnly(True)
         self.txt_events.setFixedHeight(160)
         self.txt_events.setPlaceholderText("Live translation API requests and failover events appear here...")
+        self._last_events_text = ""
         lay.addWidget(self.txt_events)
         return page
+
+    def _clear_monitor_events(self) -> None:
+        self.key_pool.clear_events()
+        self._last_events_text = ""
+        self.txt_events.clear()
+        self._refresh_monitor()
 
     def _ensure_local_server_started(self) -> None:
         if self.local_server is None:
@@ -438,6 +463,7 @@ class ProvidersDialog(QDialog):
         self._login_worker = None
         self._refresh_web_accounts()
         if ok:
+            self.key_pool.record_event("local_web_api", slot_id, message, "ok")
             self.lbl_slot_hint.setText(message)
             InfoBar.success(
                 f"Slot Activated — {slot_id}",
@@ -447,6 +473,7 @@ class ProvidersDialog(QDialog):
                 parent=self,
             )
         else:
+            self.key_pool.record_event("local_web_api", slot_id, f"Login rejected: {message[:90]}", "error")
             self.lbl_slot_hint.setText(message)
             box = FluentMessageDialog(f"Slot Login Rejected — {slot_id}", message, self, ok_text="OK")
             box.exec()
@@ -541,20 +568,84 @@ class ProvidersDialog(QDialog):
         self.accept()
 
     def _refresh_monitor(self) -> None:
-        health = self.key_pool.snapshot_health()
-        self.tbl_health.setRowCount(len(health))
-        for r, h in enumerate(health):
+        rows: List[tuple[str, str, str, str, str, str]] = []  # (prov, key, status, cd, ok_err, tone)
+
+        active_web_slots = 0
+        server_state = "Offline"
+        if self.local_server is not None:
+            st = self.local_server.get_status()
+            server_state = "Online" if st.get("running") else "Offline"
+            for info in st.get("slots") or []:
+                if not info.get("active"):
+                    continue
+                active_web_slots += 1
+                sid = str(info.get("slot_id") or "")
+                email = str(info.get("email") or "")
+                label = f"{sid} ({email})" if email else sid
+                busy = bool(info.get("busy"))
+                rate_limited = bool(info.get("rate_limited"))
+                avail = bool(info.get("available"))
+                healthy = bool(info.get("healthy"))
+                cd = float(info.get("cooldown_remaining_seconds") or 0.0)
+                reqs = int(info.get("request_count") or 0)
+                errs = int(info.get("error_count") or 0)
+
+                if busy:
+                    status_txt, tone = "Busy", "warn"
+                elif rate_limited:
+                    status_txt, tone = "Rate-Limited", "err"
+                elif not healthy:
+                    status_txt, tone = "Auth Needed", "err"
+                elif cd > 0:
+                    status_txt, tone = "Cooldown", "warn"
+                elif avail:
+                    status_txt, tone = "Ready", "ok"
+                else:
+                    status_txt, tone = "Idle", "warn"
+
+                cd_txt = "—" if cd <= 0 else f"{int(cd) if cd >= 1 else round(cd, 1)}s"
+                rows.append(("local_web_api", label, status_txt, cd_txt, f"{reqs} / {errs}", tone))
+
+        health = self.key_pool.snapshot_health(include_stored=True)
+        for h in health:
             rem = h.remaining_cooldown()
-            status = "Ready" if rem <= 0 else f"HTTP {h.last_status}"
-            self.tbl_health.setItem(r, 0, QTableWidgetItem(h.provider))
-            self.tbl_health.setItem(r, 1, QTableWidgetItem(h.masked_key))
-            self.tbl_health.setItem(r, 2, QTableWidgetItem(status))
-            self.tbl_health.setItem(r, 3, QTableWidgetItem("—" if rem <= 0 else f"{int(rem)}s"))
-            self.tbl_health.setItem(r, 4, QTableWidgetItem(f"{h.success_count} / {h.error_count}"))
+            if rem <= 0:
+                status_txt, tone = "Ready", "ok"
+            else:
+                status_txt, tone = f"HTTP {h.last_status}", "err"
+            cd_txt = "—" if rem <= 0 else f"{int(rem)}s"
+            rows.append((h.provider, h.masked_key, status_txt, cd_txt, f"{h.success_count} / {h.error_count}", tone))
+
+        self.lbl_monitor_summary.setText(
+            f"Active Provider: {self.settings.active_translation_provider}  |  "
+            f"Local Server: {server_state}  |  "
+            f"Web Slots: {active_web_slots}/15  |  "
+            f"API Keys: {len(health)}"
+        )
+
+        tone_colors = {
+            "ok": QColor("#4ADE80") if isDarkTheme() else QColor("#15803D"),
+            "warn": QColor("#FBBF24") if isDarkTheme() else QColor("#B45309"),
+            "err": QColor("#F87171") if isDarkTheme() else QColor("#B91C1C"),
+        }
+
+        self.tbl_health.setRowCount(len(rows))
+        for r, (prov, key_lbl, status_txt, cd_txt, ok_err, tone) in enumerate(rows):
+            self.tbl_health.setRowHeight(r, 34)
+            self.tbl_health.setItem(r, 0, QTableWidgetItem(prov))
+            self.tbl_health.setItem(r, 1, QTableWidgetItem(key_lbl))
+            status_item = QTableWidgetItem(status_txt)
+            status_item.setForeground(tone_colors.get(tone, QColor("#94A3B8")))
+            self.tbl_health.setItem(r, 2, status_item)
+            self.tbl_health.setItem(r, 3, QTableWidgetItem(cd_txt))
+            self.tbl_health.setItem(r, 4, QTableWidgetItem(ok_err))
 
         events = self.key_pool.snapshot_events()
         lines = [f"[{e['time']}] {e['provider']} ({e['key']}): {e['detail']}" for e in reversed(events[-40:])]
-        self.txt_events.setPlainText("\n".join(lines))
+        text_val = "\n".join(lines)
+        if text_val != getattr(self, "_last_events_text", ""):
+            self._last_events_text = text_val
+            self.txt_events.setPlainText(text_val)
 
 
 class WebGeminiAssistDialog(QDialog):

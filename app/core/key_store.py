@@ -208,6 +208,15 @@ class KeyPoolManager:
             )
         return cooldown
 
+    def record_event(self, provider: str, key_label: str, detail: str, level: str = "info") -> None:
+        """Public thread-safe hook for recording live translation / failover events from any provider."""
+        with self._lock:
+            self._record_event(provider.strip().lower(), key_label, detail, level)
+
+    def clear_events(self) -> None:
+        with self._lock:
+            self._events.clear()
+
     def _record_event(self, provider: str, masked: str, detail: str, level: str) -> None:
         self._events.append(
             {
@@ -221,9 +230,35 @@ class KeyPoolManager:
         if len(self._events) > 200:
             self._events = self._events[-200:]
 
-    def snapshot_health(self) -> List[KeyHealth]:
+    def snapshot_health(
+        self,
+        include_stored: bool = False,
+        stored_providers: Tuple[str, ...] = ("gemini", "openai", "custom_openai"),
+    ) -> List[KeyHealth]:
         with self._lock:
-            return list(self._health.values())
+            if not include_stored:
+                return list(self._health.values())
+            merged: List[KeyHealth] = []
+            seen: set[Tuple[str, str]] = set()
+            for prov in stored_providers:
+                for idx, raw_key in enumerate(self.store.get_keys(prov)):
+                    tk = (prov, raw_key)
+                    seen.add(tk)
+                    existing = self._health.get(tk)
+                    if existing is not None:
+                        merged.append(existing)
+                    else:
+                        merged.append(
+                            KeyHealth(
+                                provider=prov,
+                                key_index=idx,
+                                masked_key=mask_api_key(raw_key),
+                            )
+                        )
+            for tk, h in self._health.items():
+                if tk not in seen:
+                    merged.append(h)
+            return merged
 
     def snapshot_events(self) -> List[Dict[str, str]]:
         with self._lock:
