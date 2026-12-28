@@ -99,6 +99,8 @@ def build_web_gemini_prompt(segments: List[DubSegment], target_lang: str = "km")
         extra = (
             "- Output 100% pure Khmer script only (digits/punctuation allowed).\n"
             "- NEVER include any Thai, Chinese, Japanese, or Korean characters.\n"
+            "- For clear Khmer TTS pronunciation: insert natural spaces between clauses/phrases (do not space every single word), "
+            "end complete statements with Khmer khan '។' (with NO space before '។'), and never start a line with '...'.\n"
             "- Keep each line concise and natural for video dubbing.\n"
         )
     else:
@@ -207,7 +209,9 @@ class TranslationEngine:
             extra = (
                 " CRITICAL: Output ONLY pure Khmer script (and digits/punctuation if needed). "
                 "NEVER output any Thai characters or Chinese/Japanese characters. "
-                "Translate idioms and names phonetically into Khmer."
+                "Translate idioms and names phonetically into Khmer. "
+                "For clear Khmer TTS speech: add natural spaces between clauses/phrases (not between every single word), "
+                "end complete statements with Khmer khan '។' (no space before '។'), and never start a line with '...'."
             )
             if strict_retry:
                 extra += " PREVIOUS OUTPUT CONTAINED FORBIDDEN THAI/CJK CHARACTERS. REWRITE IN 100% PURE KHMER ONLY."
