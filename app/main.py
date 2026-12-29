@@ -122,7 +122,9 @@ def main() -> int:
         base_url=settings.local_web_base_url,
         default_browser=settings.local_web_browser,
     )
-    local_server.start()
+    # Lazy-start embedded FastAPI/Uvicorn only at boot when Local Web Gemini is the active provider
+    if settings.active_translation_provider == "local_web_api":
+        local_server.start()
 
     # Register bundled Khmer TTF fonts & Segoe UI substitutions before creating UI
     register_bundled_khmer_fonts()

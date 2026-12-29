@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Dict, Optional
 
 import numpy as np
@@ -91,6 +92,7 @@ class InteractiveLayerItem(QGraphicsObject):
         self._rotate_deg: int = 0
         self._flip_h: bool = False
         self._flip_v: bool = False
+        self._fast_mode: bool = False
         self._blur_effect: Optional[QGraphicsBlurEffect] = None
 
         self.setAcceptHoverEvents(interactive)
@@ -121,11 +123,19 @@ class InteractiveLayerItem(QGraphicsObject):
             h=self._rect.height() / self.canvas_h,
         ).clamped()
 
-    def set_pixmap(self, pixmap: Optional[QPixmap], rotate_deg: int = 0, flip_h: bool = False, flip_v: bool = False) -> None:
+    def set_pixmap(
+        self,
+        pixmap: Optional[QPixmap],
+        rotate_deg: int = 0,
+        flip_h: bool = False,
+        flip_v: bool = False,
+        fast_mode: bool = False,
+    ) -> None:
         self._pixmap = pixmap
         self._rotate_deg = rotate_deg
         self._flip_h = flip_h
         self._flip_v = flip_v
+        self._fast_mode = fast_mode
         self.update()
 
     def set_text_style(
@@ -213,8 +223,8 @@ class InteractiveLayerItem(QGraphicsObject):
         return None
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, not self._fast_mode)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not self._fast_mode)
         r = self._rect
 
         if self._is_blur_box:
@@ -232,16 +242,22 @@ class InteractiveLayerItem(QGraphicsObject):
                     tf.scale(1.0, -1.0)
                 if self._rotate_deg:
                     tf.rotate(self._rotate_deg)
-                pm = pm.transformed(tf, Qt.TransformationMode.SmoothTransformation)
-            scaled = pm.scaled(
-                max(2, int(r.width())),
-                max(2, int(r.height())),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            px = r.x() + (r.width() - scaled.width()) * 0.5
-            py = r.y() + (r.height() - scaled.height()) * 0.5
-            painter.drawPixmap(QPointF(px, py), scaled)
+                xform_mode = (
+                    Qt.TransformationMode.FastTransformation
+                    if self._fast_mode
+                    else Qt.TransformationMode.SmoothTransformation
+                )
+                pm = pm.transformed(tf, xform_mode)
+            pw = max(1.0, float(pm.width()))
+            ph = max(1.0, float(pm.height()))
+            rw = max(2.0, r.width())
+            rh = max(2.0, r.height())
+            scale = min(rw / pw, rh / ph)
+            draw_w = pw * scale
+            draw_h = ph * scale
+            px = r.x() + (rw - draw_w) * 0.5
+            py = r.y() + (rh - draw_h) * 0.5
+            painter.drawPixmap(QRectF(px, py, draw_w, draw_h), pm, QRectF(0.0, 0.0, pw, ph))
         elif self._text:
             font = QFont(self._font_family)
             font.setPixelSize(max(14, int(self._font_size)))
@@ -418,6 +434,8 @@ class VideoPreviewCanvas(QWidget):
         self._canvas_w: float = 1280.0
         self._canvas_h: float = 720.0
         self._current_pixmap: Optional[QPixmap] = None
+        self._last_frame_ts: float = 0.0
+        self._blur_frame_counter: int = 0
         self._logo_pixmap: Optional[QPixmap] = None
         self._logo_path_loaded: str = ""
         self._sponsor_pixmap: Optional[QPixmap] = None
@@ -562,11 +580,28 @@ class VideoPreviewCanvas(QWidget):
             self._media_player.play()
 
     def stop_playback(self) -> None:
+        was_playing = self._playing
         self._playing = False
+        self._last_frame_ts = 0.0
         if hasattr(self, "btn_play"):
             self.btn_play.setIcon(FluentIcon.PLAY)
         self._media_audio.setMuted(False)
         self._media_player.pause()
+        if was_playing and self._current_pixmap is not None:
+            self._refresh_background_and_video()
+
+    def release_preview_memory(self) -> None:
+        """Drop decoded preview pixmap buffers when hidden to tray to minimize idle RAM."""
+        self.stop_playback()
+        self._current_pixmap = None
+        self.bg_blur_pix.setPixmap(QPixmap())
+        self.bg_blur_pix.setVisible(False)
+        self.layers["video"].set_pixmap(None)
+
+    def restore_preview_frame(self) -> None:
+        """Reload the paused preview frame when reopening the window from system tray."""
+        if self._video_path and Path(self._video_path).exists() and self._current_pixmap is None:
+            self.seek_to(self._current_ts, sync_player=False)
 
     def play_from(self, timestamp_s: float, muted: bool = False) -> None:
         if not self._video_path or self._duration <= 0:
@@ -587,9 +622,22 @@ class VideoPreviewCanvas(QWidget):
     def _on_video_frame(self, frame: QVideoFrame) -> None:
         if not frame.isValid():
             return
+        if self._playing:
+            now = time.monotonic()
+            if (now - self._last_frame_ts) < 0.032:
+                return
+            self._last_frame_ts = now
         img = frame.toImage()
         if img.isNull():
             return
+        # Cap live-playback preview frames to 720px on the long edge to cut CPU/RAM on 1080p/4K videos
+        if self._playing and max(img.width(), img.height()) > 720:
+            img = img.scaled(
+                720,
+                720,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
         self._current_pixmap = QPixmap.fromImage(img)
         self._refresh_background_and_video()
 
@@ -703,17 +751,26 @@ class VideoPreviewCanvas(QWidget):
                 )
             )
             if needs_blur_bg and self._current_pixmap is not None:
-                cover = self._current_pixmap.scaled(
-                    int(self._canvas_w),
-                    int(self._canvas_h),
-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                    Qt.TransformationMode.FastTransformation if self._playing else Qt.TransformationMode.SmoothTransformation,
-                )
-                cx = max(0, (cover.width() - int(self._canvas_w)) // 2)
-                cy = max(0, (cover.height() - int(self._canvas_h)) // 2)
-                cropped = cover.copy(cx, cy, int(self._canvas_w), int(self._canvas_h))
-                self.bg_blur_pix.setPixmap(cropped)
-                self._bg_blur_effect.setBlurRadius(max(2.0, float(bg.blur_sigma)))
+                # Render blur background at 1/4 resolution (~16x less CPU/RAM, visually identical once blurred)
+                self._blur_frame_counter += 1
+                should_update_blur = (not self._playing) or (self._blur_frame_counter % 3 == 1) or self.bg_blur_pix.pixmap().isNull()
+                if should_update_blur:
+                    bw = max(64, int(round(self._canvas_w * 0.25)))
+                    bh = max(64, int(round(self._canvas_h * 0.25)))
+                    cover = self._current_pixmap.scaled(
+                        bw,
+                        bh,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.FastTransformation,
+                    )
+                    cx = max(0, (cover.width() - bw) // 2)
+                    cy = max(0, (cover.height() - bh) // 2)
+                    cropped = cover.copy(cx, cy, bw, bh)
+                    self.bg_blur_pix.setPixmap(cropped)
+                    self.bg_blur_pix.setTransform(
+                        QTransform.fromScale(self._canvas_w / float(bw), self._canvas_h / float(bh))
+                    )
+                    self._bg_blur_effect.setBlurRadius(max(1.5, float(bg.blur_sigma) * 0.25))
                 self.bg_blur_pix.setVisible(True)
             else:
                 self.bg_blur_pix.setVisible(False)
@@ -726,6 +783,7 @@ class VideoPreviewCanvas(QWidget):
             rotate_deg=tf.rotate_deg if self.interactive else 0,
             flip_h=tf.flip_h if self.interactive else False,
             flip_v=tf.flip_v if self.interactive else False,
+            fast_mode=self._playing,
         )
 
     def _refresh_overlays(self) -> None:

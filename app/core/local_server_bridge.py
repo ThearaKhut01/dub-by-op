@@ -13,11 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-import uvicorn
-
 from app.core.config import StoragePaths
 from local_api_server.config import SERVER_HOST, SERVER_PORT, ServerConfig
-from local_api_server.server import create_app
 from local_api_server.slot_manager import DuplicateAccountError, MultiAccountSlotManager
 
 logger = logging.getLogger("dub_by_op.local_server")
@@ -69,7 +66,7 @@ class LocalServerBridge:
         self._lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._uvicorn_server: Optional[uvicorn.Server] = None
+        self._uvicorn_server: Optional[Any] = None
         self._external_server_detected: bool = False
         self._last_error: str = ""
 
@@ -101,6 +98,9 @@ class LocalServerBridge:
             ready_event = threading.Event()
 
             def _serve_thread() -> None:
+                import uvicorn
+                from local_api_server.server import create_app
+
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
                 self._loop = loop

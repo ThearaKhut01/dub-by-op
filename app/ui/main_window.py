@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import shutil
@@ -545,6 +546,10 @@ class MainWindow(FluentWindow):
 
     def _restore_from_tray(self) -> None:
         bring_window_to_front(self)
+        if hasattr(self, "preview_original"):
+            self.preview_original.restore_preview_frame()
+        if hasattr(self, "preview_design"):
+            self.preview_design.restore_preview_frame()
 
     def quit_application(self) -> None:
         """Explicitly stop all background work and terminate Dub by OP."""
@@ -2098,13 +2103,16 @@ class MainWindow(FluentWindow):
         model_dir = self.model_manager.model_dir(model_id)
 
         def _work(cb):
-            return self.separator.separate(
-                Path(self.project.extracted_audio),
-                ws / "stems",
-                model_id=model_id,
-                model_dir=model_dir,
-                progress_cb=cb,
-            )
+            try:
+                return self.separator.separate(
+                    Path(self.project.extracted_audio),
+                    ws / "stems",
+                    model_id=model_id,
+                    model_dir=model_dir,
+                    progress_cb=cb,
+                )
+            finally:
+                GLOBAL_MEMORY_REGISTRY.unload_slot("separator")
 
         def _done(res):
             self.project.vocals_wav = str(res.vocals_wav)
@@ -2139,35 +2147,41 @@ class MainWindow(FluentWindow):
         male_v, female_v = self._resolved_voices()
 
         def _work(cb):
-            if stt_model.startswith("whisper-"):
-                segs = self.stt_whisper.transcribe(
-                    speech_audio, model_id=stt_model, model_dir=stt_dir, language=src_lang, progress_cb=cb
-                )
-            else:
-                segs = self.stt_sensevoice.transcribe(
-                    speech_audio, model_dir=stt_dir, language=src_lang, progress_cb=cb
-                )
-            if segs:
-                if voice_mode in ("male_only", "female_only"):
-                    forced = "male" if voice_mode == "male_only" else "female"
-                    v_id = male_v if forced == "male" else female_v
-                    for s in segs:
-                        s.gender = forced
-                        s.voice_id = v_id
-                        s.gender_source = "forced"
-                        s.gender_confidence = 1.0
-                elif auto_gender:
-                    # Rule §3.3: Immediately run per-line Male/Female detection after STT completes
-                    self.gender_engine.detect_for_segments(
-                        speech_audio,
-                        segs,
-                        model_id=gender_model,
-                        model_dir=gender_dir,
-                        male_voice=male_v,
-                        female_voice=female_v,
-                        progress_cb=cb,
+            GLOBAL_MEMORY_REGISTRY.unload_slot("separator")
+            try:
+                if stt_model.startswith("whisper-"):
+                    segs = self.stt_whisper.transcribe(
+                        speech_audio, model_id=stt_model, model_dir=stt_dir, language=src_lang, progress_cb=cb
                     )
-            return segs
+                else:
+                    segs = self.stt_sensevoice.transcribe(
+                        speech_audio, model_dir=stt_dir, language=src_lang, progress_cb=cb
+                    )
+                GLOBAL_MEMORY_REGISTRY.unload_slot("stt")
+                if segs:
+                    if voice_mode in ("male_only", "female_only"):
+                        forced = "male" if voice_mode == "male_only" else "female"
+                        v_id = male_v if forced == "male" else female_v
+                        for s in segs:
+                            s.gender = forced
+                            s.voice_id = v_id
+                            s.gender_source = "forced"
+                            s.gender_confidence = 1.0
+                    elif auto_gender:
+                        # Rule §3.3: Immediately run per-line Male/Female detection after STT completes
+                        self.gender_engine.detect_for_segments(
+                            speech_audio,
+                            segs,
+                            model_id=gender_model,
+                            model_dir=gender_dir,
+                            male_voice=male_v,
+                            female_voice=female_v,
+                            progress_cb=cb,
+                        )
+                return segs
+            finally:
+                GLOBAL_MEMORY_REGISTRY.unload_slot("stt")
+                GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
 
         def _done(segs):
             self.project.segments = segs  # type: ignore[assignment]
@@ -2190,15 +2204,18 @@ class MainWindow(FluentWindow):
         male_v, female_v = self._resolved_voices()
 
         def _work(cb):
-            return self.gender_engine.detect_for_segments(
-                speech_audio,
-                self.project.segments,
-                model_id=gender_model,
-                model_dir=gender_dir,
-                male_voice=male_v,
-                female_voice=female_v,
-                progress_cb=cb,
-            )
+            try:
+                return self.gender_engine.detect_for_segments(
+                    speech_audio,
+                    self.project.segments,
+                    model_id=gender_model,
+                    model_dir=gender_dir,
+                    male_voice=male_v,
+                    female_voice=female_v,
+                    progress_cb=cb,
+                )
+            finally:
+                GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
 
         self._start_worker(_work, lambda segs: self.dubbing_table.set_segments(segs))
 
@@ -2234,15 +2251,19 @@ class MainWindow(FluentWindow):
         gguf = self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf"
 
         def _work(cb):
-            return self.translator.translate_segments(
-                self.project.segments,
-                provider=prov,
-                target_lang=target,
-                model=model,
-                custom_base_url=base_url,
-                offline_gguf_path=gguf,
-                progress_cb=cb,
-            )
+            try:
+                return self.translator.translate_segments(
+                    self.project.segments,
+                    provider=prov,
+                    target_lang=target,
+                    model=model,
+                    custom_base_url=base_url,
+                    offline_gguf_path=gguf,
+                    progress_cb=cb,
+                )
+            finally:
+                if prov == "offline_qwen3":
+                    GLOBAL_MEMORY_REGISTRY.unload_slot("translation")
 
         self._start_worker(_work, lambda segs: self.dubbing_table.set_segments(segs))
 
@@ -2349,95 +2370,103 @@ class MainWindow(FluentWindow):
                 }
 
             # Step 1: Vocal Separation (0% -> 22%)
-            if do_sep and not (vocals_path and Path(vocals_path).exists()):
-                cb(2, "Auto Dub [1/4]: Separating Vocals & BGM...")
-                sep_res = self.separator.separate(
-                    Path(self.project.extracted_audio),
-                    ws / "stems",
-                    model_id=sep_model,
-                    model_dir=sep_dir,
-                    progress_cb=lambda p, m: cb(2 + int(p * 0.20), f"[1/4] {m}"),
-                )
-                vocals_path = str(sep_res.vocals_wav)
-                bgm_path = str(sep_res.bgm_wav)
-                self.project.vocals_wav = vocals_path
-                self.project.bgm_wav = bgm_path
+            try:
+                if do_sep and not (vocals_path and Path(vocals_path).exists()):
+                    cb(2, "Auto Dub [1/4]: Separating Vocals & BGM...")
+                    sep_res = self.separator.separate(
+                        Path(self.project.extracted_audio),
+                        ws / "stems",
+                        model_id=sep_model,
+                        model_dir=sep_dir,
+                        progress_cb=lambda p, m: cb(2 + int(p * 0.20), f"[1/4] {m}"),
+                    )
+                    vocals_path = str(sep_res.vocals_wav)
+                    bgm_path = str(sep_res.bgm_wav)
+                    self.project.vocals_wav = vocals_path
+                    self.project.bgm_wav = bgm_path
+                    GLOBAL_MEMORY_REGISTRY.unload_slot("separator")
 
-            speech_audio = vocals_path or self.project.extracted_audio
+                speech_audio = vocals_path or self.project.extracted_audio
 
-            # Step 2: Transcribe + Auto-Gender (22% -> 52%)
-            cb(24, "Auto Dub [2/4]: Transcribing speech...")
-            if stt_model.startswith("whisper-"):
-                segs = self.stt_whisper.transcribe(
-                    speech_audio,
-                    model_id=stt_model,
-                    model_dir=stt_dir,
-                    language=src_lang,
-                    progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
-                )
-            else:
-                segs = self.stt_sensevoice.transcribe(
-                    speech_audio,
-                    model_dir=stt_dir,
-                    language=src_lang,
-                    progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
-                )
+                # Step 2: Transcribe + Auto-Gender (22% -> 52%)
+                cb(24, "Auto Dub [2/4]: Transcribing speech...")
+                if stt_model.startswith("whisper-"):
+                    segs = self.stt_whisper.transcribe(
+                        speech_audio,
+                        model_id=stt_model,
+                        model_dir=stt_dir,
+                        language=src_lang,
+                        progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
+                    )
+                else:
+                    segs = self.stt_sensevoice.transcribe(
+                        speech_audio,
+                        model_dir=stt_dir,
+                        language=src_lang,
+                        progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
+                    )
+                GLOBAL_MEMORY_REGISTRY.unload_slot("stt")
 
-            if not segs:
-                raise RuntimeError("No speech segments were detected in the audio track.")
+                if not segs:
+                    raise RuntimeError("No speech segments were detected in the audio track.")
 
-            if voice_mode in ("male_only", "female_only"):
-                forced = "male" if voice_mode == "male_only" else "female"
-                v_id = male_v if forced == "male" else female_v
-                for s in segs:
-                    s.gender = forced
-                    s.voice_id = v_id
-                    s.gender_source = "forced"
-                    s.gender_confidence = 1.0
-            elif auto_gender:
-                self.gender_engine.detect_for_segments(
-                    speech_audio,
+                if voice_mode in ("male_only", "female_only"):
+                    forced = "male" if voice_mode == "male_only" else "female"
+                    v_id = male_v if forced == "male" else female_v
+                    for s in segs:
+                        s.gender = forced
+                        s.voice_id = v_id
+                        s.gender_source = "forced"
+                        s.gender_confidence = 1.0
+                elif auto_gender:
+                    self.gender_engine.detect_for_segments(
+                        speech_audio,
+                        segs,
+                        model_id=gender_model,
+                        model_dir=gender_dir,
+                        male_voice=male_v,
+                        female_voice=female_v,
+                        progress_cb=lambda p, m: cb(44 + int(p * 0.08), f"[2/4] {m}"),
+                    )
+                    GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
+
+                # Checkpoint segments so Steps 1-3 & partial TTS progress are preserved even if a later step pauses
+                self.project.segments = segs
+
+                # Step 3: Translate Track (52% -> 74%)
+                cb(54, f"Auto Dub [3/4]: Translating {len(segs)} lines ({prov})...")
+                self.translator.translate_segments(
                     segs,
-                    model_id=gender_model,
-                    model_dir=gender_dir,
+                    provider=prov,
+                    target_lang=target_lang,
+                    model=tr_model,
+                    custom_base_url=tr_base_url,
+                    offline_gguf_path=gguf,
+                    progress_cb=lambda p, m: cb(54 + int(p * 0.20), f"[3/4] {m}"),
+                )
+                if prov == "offline_qwen3":
+                    GLOBAL_MEMORY_REGISTRY.unload_slot("translation")
+
+                # Step 4: Generate Edge TTS (74% -> 100%)
+                cb(75, "Auto Dub [4/4]: Synthesizing dubbed voice track...")
+                run_dir, rate = self.tts_engine.synthesize_segments(
+                    segs,
+                    project_dub_root=ws / "dub",
                     male_voice=male_v,
                     female_voice=female_v,
-                    progress_cb=lambda p, m: cb(44 + int(p * 0.08), f"[2/4] {m}"),
+                    target_language=target_lang,
+                    progress_cb=lambda p, m: cb(75 + int(p * 0.24), f"[4/4] {m}"),
+                    on_checkpoint=lambda: self.project_store.save_project(self.project),
                 )
-
-            # Checkpoint segments so Steps 1-3 & partial TTS progress are preserved even if a later step pauses
-            self.project.segments = segs
-
-            # Step 3: Translate Track (52% -> 74%)
-            cb(54, f"Auto Dub [3/4]: Translating {len(segs)} lines ({prov})...")
-            self.translator.translate_segments(
-                segs,
-                provider=prov,
-                target_lang=target_lang,
-                model=tr_model,
-                custom_base_url=tr_base_url,
-                offline_gguf_path=gguf,
-                progress_cb=lambda p, m: cb(54 + int(p * 0.20), f"[3/4] {m}"),
-            )
-
-            # Step 4: Generate Edge TTS (74% -> 100%)
-            cb(75, "Auto Dub [4/4]: Synthesizing dubbed voice track...")
-            run_dir, rate = self.tts_engine.synthesize_segments(
-                segs,
-                project_dub_root=ws / "dub",
-                male_voice=male_v,
-                female_voice=female_v,
-                target_language=target_lang,
-                progress_cb=lambda p, m: cb(75 + int(p * 0.24), f"[4/4] {m}"),
-                on_checkpoint=lambda: self.project_store.save_project(self.project),
-            )
-            return {
-                "vocals_wav": vocals_path,
-                "bgm_wav": bgm_path,
-                "segments": segs,
-                "run_dir": run_dir,
-                "rate": rate,
-            }
+                return {
+                    "vocals_wav": vocals_path,
+                    "bgm_wav": bgm_path,
+                    "segments": segs,
+                    "run_dir": run_dir,
+                    "rate": rate,
+                }
+            finally:
+                GLOBAL_MEMORY_REGISTRY.unload_all()
 
         def _done(res):
             self.project.vocals_wav = res["vocals_wav"]
@@ -2824,6 +2853,7 @@ class MainWindow(FluentWindow):
                         )
                         speech_wav = str(sep_res.vocals_wav)
                         bgm_wav = sep_res.bgm_wav
+                        GLOBAL_MEMORY_REGISTRY.unload_slot("separator")
 
                     if _check_cancel():
                         raise InterruptedError("Stopped by user")
@@ -2845,6 +2875,7 @@ class MainWindow(FluentWindow):
                             snap_src_lang,
                             progress_cb=lambda p, m: _emit_step(0.32 + 0.16 * (p / 100.0), f"2/6 {m}"),
                         )
+                    GLOBAL_MEMORY_REGISTRY.unload_slot("stt")
 
                     if not segs:
                         raise RuntimeError("No speech segments detected in video.")
@@ -2870,6 +2901,7 @@ class MainWindow(FluentWindow):
                             male_voice=male_v,
                             female_voice=female_v,
                         )
+                        GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
                     else:
                         for s in segs:
                             s.voice_id = female_v if s.gender == "female" else male_v
@@ -2887,6 +2919,8 @@ class MainWindow(FluentWindow):
                         offline_gguf_path=self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf",
                         progress_cb=lambda p, m: _emit_step(0.58 + 0.14 * (p / 100.0), f"4/6 {m}"),
                     )
+                    if snap_prov == "offline_qwen3":
+                        GLOBAL_MEMORY_REGISTRY.unload_slot("translation")
 
                     if _check_cancel():
                         raise InterruptedError("Stopped by user")
@@ -2934,6 +2968,8 @@ class MainWindow(FluentWindow):
                     err_cnt += 1
                     logger.warning("Batch job failed for %s: %s", job.video_path, exc, exc_info=True)
                     cb(int(((pos + 1) / float(total)) * 100), f"[Batch {pos + 1}/{total}] Error: {job.message[:80]}")
+                finally:
+                    GLOBAL_MEMORY_REGISTRY.unload_all()
 
             return {"done": done_cnt, "errors": err_cnt, "total": total, "stopped": stopped}
 
@@ -2996,6 +3032,8 @@ class MainWindow(FluentWindow):
         self._refresh_readiness_badges()
 
     def _open_providers_dialog(self, initial_page: int = 0) -> None:
+        if self.local_server is not None and not self.local_server.is_running:
+            self.local_server.start()
         dlg = ProvidersDialog(
             self.settings,
             self.paths,
@@ -3058,13 +3096,16 @@ class MainWindow(FluentWindow):
         if not self._quitting and self._tray_icon is not None and self._tray_icon.isVisible():
             self._auto_save_project()
             if hasattr(self, "preview_original"):
-                self.preview_original.stop_playback()
+                self.preview_original.release_preview_memory()
             if hasattr(self, "preview_design"):
-                self.preview_design.stop_playback()
+                self.preview_design.release_preview_memory()
             if hasattr(self, "timeline"):
                 self.timeline.stop_live_mix()
             if hasattr(self, "_audio_player"):
                 self._audio_player.stop()
+            if not (self._active_worker is not None and self._active_worker.isRunning()):
+                GLOBAL_MEMORY_REGISTRY.unload_all()
+                gc.collect()
             event.ignore()
             self.hide()
             if not self._tray_hint_shown:
