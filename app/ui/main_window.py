@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import threading
 import traceback
 from pathlib import Path
 from typing import Callable, List, Optional
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMenu,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QTableWidgetItem,
@@ -59,6 +62,7 @@ from qfluentwidgets import (
     ToolButton,
     ToolTipFilter,
     ToolTipPosition,
+    TransparentToolButton,
     isDarkTheme,
     toggleTheme,
 )
@@ -312,6 +316,9 @@ class MainWindow(FluentWindow):
             female_voice=settings.female_voice,
         )
         self.batch_jobs: List[BatchJob] = []
+        self._batch_output_dir: str = ""
+        self._batch_running: bool = False
+        self._batch_cancel_event = threading.Event()
         self._active_worker: Optional[_StudioWorker] = None
         self._theme_toast: Optional[InfoBar] = None
         self._quitting: bool = False
@@ -553,6 +560,8 @@ class MainWindow(FluentWindow):
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        if hasattr(self, "_batch_cancel_event"):
+            self._batch_cancel_event.set()
         self._auto_save_project()
         if hasattr(self, "preview_original"):
             self.preview_original.stop_playback()
@@ -600,6 +609,8 @@ class MainWindow(FluentWindow):
 
         toggleTheme()
         self._refresh_readiness_badges()
+        if hasattr(self, "batch_jobs") and self.batch_jobs:
+            self._refresh_batch_table()
         if hasattr(self, "_workspace_resize_handle"):
             self._workspace_resize_handle.update()
         if hasattr(self, "timeline"):
@@ -1079,38 +1090,100 @@ class MainWindow(FluentWindow):
         lay.setSpacing(12)
 
         lay.addWidget(TitleLabel("Batch Video Queue", w))
-        lay.addWidget(CaptionLabel("Queue multiple videos for automated separation, transcription, translation, Edge TTS, and MP4 export.", w))
+        lbl_sub = CaptionLabel(
+            "Queue multiple videos for automated separation, transcription, translation, Edge TTS, and 48 kHz MP4 export.",
+            w,
+        )
+        lbl_sub.setWordWrap(True)
+        lay.addWidget(lbl_sub)
 
-        bar_card = CardWidget(w)
-        bar = QHBoxLayout(bar_card)
-        bar.setContentsMargins(14, 10, 14, 10)
-        bar.setSpacing(10)
+        bar_card = SimpleCardWidget(w)
+        bar_col = QVBoxLayout(bar_card)
+        bar_col.setContentsMargins(14, 12, 14, 12)
+        bar_col.setSpacing(10)
 
-        btn_add = PushButton(FluentIcon.ADD, "Add Videos to Queue", bar_card)
-        btn_add.clicked.connect(self._add_batch_videos)
-        btn_clear = PushButton(FluentIcon.DELETE, "Clear Queue", bar_card)
-        btn_clear.clicked.connect(self._clear_batch_queue)
+        # Row 1: Primary queue actions (always fits without clipping)
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.btn_add_batch = PushButton(FluentIcon.ADD, "Add Videos", bar_card)
+        self.btn_add_batch.clicked.connect(self._add_batch_videos)
+
+        self.btn_clear_batch = PushButton(FluentIcon.DELETE, "Clear Queue", bar_card)
+        self.btn_clear_batch.clicked.connect(self._clear_batch_queue)
+
+        self.btn_stop_batch = PushButton(FluentIcon.CLOSE, "Stop", bar_card)
+        self.btn_stop_batch.setEnabled(False)
+        self.btn_stop_batch.clicked.connect(self._stop_batch_queue)
+
+        self.btn_run_batch = PrimaryPushButton(FluentIcon.PLAY, "Run Batch Queue", bar_card)
+        self.btn_run_batch.clicked.connect(self._run_batch_queue)
+
+        row1.addWidget(self.btn_add_batch)
+        row1.addWidget(self.btn_clear_batch)
+        row1.addStretch(1)
+        row1.addWidget(self.btn_stop_batch)
+        row1.addWidget(self.btn_run_batch)
+        bar_col.addLayout(row1)
+
+        # Row 2: Preset & Output folder controls
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
         self.cmb_batch_preset = ComboBox(bar_card)
-        btn_run_batch = PrimaryPushButton(FluentIcon.PLAY, "Run Batch Queue", bar_card)
-        btn_run_batch.clicked.connect(self._run_batch_queue)
+        self.cmb_batch_preset.setMinimumWidth(165)
 
-        bar.addWidget(btn_add)
-        bar.addWidget(btn_clear)
-        bar.addWidget(BodyLabel("Apply Preset:", bar_card))
-        bar.addWidget(self.cmb_batch_preset)
-        bar.addStretch(1)
-        bar.addWidget(btn_run_batch)
+        self.btn_apply_batch_preset = PushButton(FluentIcon.SYNC, "Apply", bar_card)
+        self.btn_apply_batch_preset.setToolTip("Apply selected preset to all queued/pending videos")
+        self.btn_apply_batch_preset.clicked.connect(self._apply_preset_to_queued_batch)
+
+        self.btn_batch_out_dir = PushButton(FluentIcon.FOLDER, "Output Folder", bar_card)
+        self.btn_batch_out_dir.clicked.connect(self._choose_batch_output_dir)
+        self.lbl_batch_out_dir = CaptionLabel("Output: Same folder as source (<name>_dubbed.mp4)", bar_card)
+        self.lbl_batch_out_dir.setToolTip("Output: Same folder as each source video (<name>_dubbed.mp4)")
+        self.lbl_batch_out_dir.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.btn_open_batch_out = PushButton(FluentIcon.FOLDER, "Open Output", bar_card)
+        self.btn_open_batch_out.clicked.connect(self._open_batch_output_folder)
+
+        row2.addWidget(BodyLabel("Preset:", bar_card))
+        row2.addWidget(self.cmb_batch_preset)
+        row2.addWidget(self.btn_apply_batch_preset)
+        row2.addSpacing(8)
+        row2.addWidget(self.btn_batch_out_dir)
+        row2.addWidget(self.lbl_batch_out_dir, 1)
+        row2.addWidget(self.btn_open_batch_out)
+        bar_col.addLayout(row2)
         lay.addWidget(bar_card)
 
+        # Live Batch Progress Bar right inside Batch Queue tab
+        prog_card = SimpleCardWidget(w)
+        p_lay = QVBoxLayout(prog_card)
+        p_lay.setContentsMargins(14, 10, 14, 10)
+        p_lay.setSpacing(6)
+        self.lbl_batch_status = CaptionLabel("Ready — add videos and click 'Run Batch Queue'.", prog_card)
+        self.batch_progress_bar = ProgressBar(prog_card)
+        self.batch_progress_bar.setRange(0, 100)
+        self.batch_progress_bar.setValue(0)
+        p_lay.addWidget(self.lbl_batch_status)
+        p_lay.addWidget(self.batch_progress_bar)
+        lay.addWidget(prog_card)
+
         self.tbl_batch = TableWidget(w)
-        self.tbl_batch.setColumnCount(4)
+        self.tbl_batch.setColumnCount(5)
         self.tbl_batch.setRowCount(0)
         self.tbl_batch.setBorderVisible(True)
         self.tbl_batch.setBorderRadius(8)
-        self.tbl_batch.setHorizontalHeaderLabels(["Video File", "Preset", "Status", "Detail"])
+        self.tbl_batch.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_batch.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_batch.setHorizontalHeaderLabels(["Video File", "Preset", "Status", "Progress / Detail", "Action"])
         self.tbl_batch.verticalHeader().setVisible(False)
-        self.tbl_batch.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.tbl_batch.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr = self.tbl_batch.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.tbl_batch.setColumnWidth(1, 170)
+        self.tbl_batch.setColumnWidth(2, 92)
+        self.tbl_batch.setColumnWidth(4, 78)
         lay.addWidget(self.tbl_batch, 1)
         return w
 
@@ -1777,12 +1850,26 @@ class MainWindow(FluentWindow):
             self.btn_step_tts,
             self.btn_auto_dub,
             self.btn_step_exp,
+            self.btn_add_batch,
+            self.btn_clear_batch,
+            self.btn_apply_batch_preset,
+            self.btn_batch_out_dir,
+            self.cmb_batch_preset,
+            self.btn_run_batch,
         ):
-            btn.setEnabled(not busy)
+            if btn is not None:
+                btn.setEnabled(not busy)
+        if hasattr(self, "btn_stop_batch"):
+            self.btn_stop_batch.setEnabled(bool(busy and self._batch_running))
 
     def _on_worker_progress(self, pct: int, msg: str) -> None:
-        self.progress_bar.setValue(max(0, min(100, pct)))
+        clamped = max(0, min(100, pct))
+        self.progress_bar.setValue(clamped)
         self._set_status(f"● {msg}", "busy")
+        if self._batch_running and hasattr(self, "batch_progress_bar"):
+            self.batch_progress_bar.setValue(clamped)
+            self.lbl_batch_status.setText(msg)
+            self._update_batch_table_live()
         self._log(msg)
 
     def _on_worker_done(self, result: object, cb: Callable[[object], None]) -> None:
@@ -1793,8 +1880,13 @@ class MainWindow(FluentWindow):
         self._auto_save_project()
 
     def _on_worker_failed(self, friendly_msg: str, technical_details: str) -> None:
+        was_batch = self._batch_running
+        self._batch_running = False
         self._set_busy(False)
         self._set_status("▲ Action required", "warn")
+        if was_batch and hasattr(self, "lbl_batch_status"):
+            self.lbl_batch_status.setText(f"Batch error: {friendly_msg}")
+            self._refresh_batch_table()
         # Preserve and display any partial progress (e.g. 80% completed Edge TTS clips)
         if self.project.segments:
             self.dubbing_table.set_segments(self.project.segments)
@@ -2433,32 +2525,187 @@ class MainWindow(FluentWindow):
         self._start_worker(_work, _done)
 
     # ------------------------------------------------------------------ Batch Queue
+    def _resolve_batch_output_path(self, video_path: str) -> str:
+        src = Path(video_path)
+        out_name = f"{src.stem}_dubbed.mp4"
+        if self._batch_output_dir and Path(self._batch_output_dir).is_dir():
+            return str(Path(self._batch_output_dir) / out_name)
+        return str(src.with_name(out_name))
+
+    def _choose_batch_output_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Batch Output Folder", self._batch_output_dir or "")
+        if not folder:
+            return
+        self._batch_output_dir = folder
+        self.lbl_batch_out_dir.setText(f"Output: {folder}")
+        self.lbl_batch_out_dir.setToolTip(f"Output Folder: {folder}")
+        for job in self.batch_jobs:
+            if job.status != "done":
+                job.output_path = self._resolve_batch_output_path(job.video_path)
+        self._refresh_batch_table()
+
+    def _open_batch_output_folder(self) -> None:
+        target = self._batch_output_dir
+        if not target:
+            for job in reversed(self.batch_jobs):
+                p = Path(job.output_path).parent
+                if p.exists():
+                    target = str(p)
+                    break
+        if target and Path(target).exists():
+            os.startfile(target)  # type: ignore[attr-defined]
+        else:
+            InfoBar.warning("No Output Folder", "Add or export at least one batch video first.", duration=2200, parent=self)
+
+    def _apply_preset_to_queued_batch(self) -> None:
+        preset = self.cmb_batch_preset.currentText() or "Current Studio Design"
+        updated = 0
+        for job in self.batch_jobs:
+            if job.status in ("queued", "error", "cancelled"):
+                job.preset_name = preset
+                updated += 1
+        self._refresh_batch_table()
+        if updated:
+            InfoBar.success("Preset Updated", f"Applied '{preset}' to {updated} queued video(s).", duration=2000, parent=self)
+
     def _add_batch_videos(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self, "Select Videos for Batch Queue", "", "Videos (*.mp4 *.mkv *.mov *.avi *.webm)"
         )
+        if not files:
+            return
         preset = self.cmb_batch_preset.currentText() or "Current Studio Design"
+        existing = {str(Path(j.video_path).resolve()).lower() for j in self.batch_jobs}
+        added = 0
         for f in files:
-            out = str(Path(f).with_name(f"{Path(f).stem}_dubbed.mp4"))
-            self.batch_jobs.append(BatchJob(video_path=f, output_path=out, preset_name=preset))
+            norm = str(Path(f).resolve()).lower()
+            if norm in existing:
+                continue
+            existing.add(norm)
+            out = self._resolve_batch_output_path(f)
+            self.batch_jobs.append(BatchJob(video_path=f, output_path=out, preset_name=preset, message="Waiting..."))
+            added += 1
         self._refresh_batch_table()
+        self.lbl_batch_status.setText(f"Ready — {len(self.batch_jobs)} video(s) in queue ({added} added).")
+
+    def _remove_batch_row(self, row: int) -> None:
+        if self._batch_running:
+            return
+        if 0 <= row < len(self.batch_jobs):
+            self.batch_jobs.pop(row)
+            self._refresh_batch_table()
+            self.lbl_batch_status.setText(f"Ready — {len(self.batch_jobs)} video(s) in queue.")
 
     def _clear_batch_queue(self) -> None:
+        if self._batch_running:
+            return
         self.batch_jobs.clear()
+        self.batch_progress_bar.setValue(0)
+        self.lbl_batch_status.setText("Ready — queue cleared.")
         self._refresh_batch_table()
+
+    def _stop_batch_queue(self) -> None:
+        if self._batch_running:
+            self._batch_cancel_event.set()
+            self.btn_stop_batch.setEnabled(False)
+            self.lbl_batch_status.setText("Stopping batch queue cleanly after current step...")
+
+    def _batch_status_style(self, status_key: str) -> tuple[str, QColor]:
+        dark = isDarkTheme()
+        status_colors = {
+            "done": QColor("#4ADE80") if dark else QColor("#15803D"),
+            "running": QColor("#38BDF8") if dark else QColor("#0284C7"),
+            "error": QColor("#F87171") if dark else QColor("#B91C1C"),
+            "cancelled": QColor("#FBBF24") if dark else QColor("#B45309"),
+            "queued": QColor("#CBD5E1") if dark else QColor("#475569"),
+        }
+        status_labels = {
+            "done": "Done ✓",
+            "running": "Running",
+            "error": "Error",
+            "cancelled": "Stopped",
+            "queued": "Queued",
+        }
+        key = (status_key or "queued").lower()
+        return status_labels.get(key, status_key), status_colors.get(key, status_colors["queued"])
+
+    def _update_batch_table_live(self) -> None:
+        """Fast in-place status/detail update during worker progress ticks without rebuilding action buttons."""
+        if self.tbl_batch.rowCount() != len(self.batch_jobs):
+            self._refresh_batch_table()
+            return
+        for r, job in enumerate(self.batch_jobs):
+            st_key = (job.status or "queued").lower()
+            label, color = self._batch_status_style(st_key)
+            s_item = self.tbl_batch.item(r, 2)
+            if s_item is not None:
+                if s_item.text() != label:
+                    s_item.setText(label)
+                    s_item.setForeground(color)
+                    if st_key == "done":
+                        self._set_batch_row_action_widget(r, job)
+            m_item = self.tbl_batch.item(r, 3)
+            detail = job.message or ("Waiting..." if st_key == "queued" else "")
+            if m_item is not None and m_item.text() != detail:
+                m_item.setText(detail)
+                m_item.setToolTip(detail)
+
+    def _set_batch_row_action_widget(self, row: int, job: BatchJob) -> None:
+        st_key = (job.status or "queued").lower()
+        act_w = QWidget(self.tbl_batch)
+        act_l = QHBoxLayout(act_w)
+        act_l.setContentsMargins(4, 2, 4, 2)
+        act_l.setSpacing(4)
+        if st_key == "done" and Path(job.output_path).exists():
+            btn_open = TransparentToolButton(FluentIcon.FOLDER, act_w)
+            btn_open.setFixedSize(26, 26)
+            btn_open.setToolTip("Open output folder")
+            btn_open.clicked.connect(
+                lambda _=False, p=str(Path(job.output_path).parent): os.startfile(p)  # type: ignore[attr-defined]
+            )
+            act_l.addWidget(btn_open)
+        btn_rm = TransparentToolButton(FluentIcon.DELETE, act_w)
+        btn_rm.setFixedSize(26, 26)
+        btn_rm.setEnabled(not self._batch_running)
+        btn_rm.setToolTip("Remove from queue")
+        btn_rm.clicked.connect(lambda _=False, row_idx=row: self._remove_batch_row(row_idx))
+        act_l.addWidget(btn_rm)
+        self.tbl_batch.setCellWidget(row, 4, act_w)
 
     def _refresh_batch_table(self) -> None:
         self.tbl_batch.setRowCount(len(self.batch_jobs))
         for r, job in enumerate(self.batch_jobs):
-            self.tbl_batch.setItem(r, 0, QTableWidgetItem(Path(job.video_path).name))
-            self.tbl_batch.setItem(r, 1, QTableWidgetItem(job.preset_name))
-            self.tbl_batch.setItem(r, 2, QTableWidgetItem(job.status))
-            self.tbl_batch.setItem(r, 3, QTableWidgetItem(job.message))
+            self.tbl_batch.setRowHeight(r, 38)
+            f_item = QTableWidgetItem(Path(job.video_path).name)
+            f_item.setToolTip(f"Source: {job.video_path}\nOutput: {job.output_path}")
+            p_item = QTableWidgetItem(job.preset_name)
+            st_key = (job.status or "queued").lower()
+            label, color = self._batch_status_style(st_key)
+            s_item = QTableWidgetItem(label)
+            s_item.setForeground(color)
+            detail = job.message or ("Waiting..." if st_key == "queued" else "")
+            m_item = QTableWidgetItem(detail)
+            m_item.setToolTip(detail)
+
+            self.tbl_batch.setItem(r, 0, f_item)
+            self.tbl_batch.setItem(r, 1, p_item)
+            self.tbl_batch.setItem(r, 2, s_item)
+            self.tbl_batch.setItem(r, 3, m_item)
+            self._set_batch_row_action_widget(r, job)
 
     def _run_batch_queue(self) -> None:
         if not self.batch_jobs:
             self._show_friendly_error("Empty Queue", "Add one or more videos to the Batch Queue first.")
             return
+
+        pending_indices = [
+            i for i, j in enumerate(self.batch_jobs)
+            if not (j.status == "done" and Path(j.output_path).exists())
+        ]
+        if not pending_indices:
+            InfoBar.success("Already Complete", "All videos in the queue are already exported.", duration=2500, parent=self)
+            return
+
         if self.chk_sep.isChecked():
             if not self._ensure_model_ready(
                 self.settings.active_separator_model, step_num=2, feature_name="Batch Vocal / BGM Separation"
@@ -2466,7 +2713,7 @@ class MainWindow(FluentWindow):
                 return
         if not self._ensure_model_ready(self.settings.active_stt_model, step_num=1, feature_name="Batch Speech-to-Text"):
             return
-        if self._current_voice_mode() == "dual":
+        if self._current_voice_mode() == "dual" and self.chk_auto_gender.isChecked():
             if not self._ensure_model_ready(
                 self.settings.active_gender_model, step_num=2, feature_name="Batch Voice Gender Detection"
             ):
@@ -2487,18 +2734,54 @@ class MainWindow(FluentWindow):
         snap_src_lang = self.cmb_src_lang.currentText()
         snap_use_sep = self.chk_sep.isChecked()
         snap_voice_mode = self._current_voice_mode()
+        snap_auto_gender = self.chk_auto_gender.isChecked()
         snap_sep_model = self.settings.active_separator_model
         snap_stt_model = self.settings.active_stt_model
         snap_gen_model = self.settings.active_gender_model
         snap_prov = self.settings.active_translation_provider
         snap_tr_model, snap_tr_base_url = self._resolve_translation_params(snap_prov)
         snap_ffmpeg = self.settings.ffmpeg_custom_path
+        snap_duck_on = self.settings.ducking_enabled
+        snap_duck_db = self.settings.ducking_threshold_db
+        snap_duck_ratio = self.settings.ducking_ratio
+        snap_lufs = self.settings.loudnorm_target_lufs
+        snap_jobs = [self.batch_jobs[i] for i in pending_indices]
+
+        for j in snap_jobs:
+            j.status = "queued"
+            j.message = "Waiting..."
+        self._batch_cancel_event.clear()
+        self._batch_running = True
+        self.batch_progress_bar.setValue(0)
+        self.lbl_batch_status.setText(f"Starting batch ({len(snap_jobs)} video(s))...")
+        self._refresh_batch_table()
 
         def _work(cb):
-            total = len(self.batch_jobs)
-            for idx, job in enumerate(self.batch_jobs):
+            total = len(snap_jobs)
+            done_cnt = 0
+            err_cnt = 0
+            stopped = False
+
+            def _check_cancel() -> bool:
+                return self._batch_cancel_event.is_set()
+
+            for pos, job in enumerate(snap_jobs):
+                if _check_cancel():
+                    stopped = True
+                    job.status = "cancelled"
+                    job.message = "Stopped by user"
+                    continue
+
+                base_pct = int((pos / float(total)) * 100)
+                span_pct = 100.0 / float(total)
+                vname = Path(job.video_path).name
                 job.status = "running"
-                cb(int(idx / total * 100), f"[Batch {idx + 1}/{total}] Processing {Path(job.video_path).name}...")
+
+                def _emit_step(frac: float, detail: str) -> None:
+                    job.message = detail
+                    overall = min(99, int(base_pct + max(0.0, min(1.0, frac)) * span_pct))
+                    cb(overall, f"[Batch {pos + 1}/{total}] {vname} — {detail}")
+
                 try:
                     design = DesignConfig.from_dict(snap_design.to_dict())
                     male_v, female_v = snap_male_v, snap_female_v
@@ -2511,6 +2794,7 @@ class MainWindow(FluentWindow):
                             female_v = str(loaded["female_voice"])
                             target_lang = str(loaded["target_language"])
 
+                    _emit_step(0.05, "1/6 Probing & extracting audio...")
                     info = probe_media(job.video_path, custom_ffmpeg=snap_ffmpeg)
                     b_proj = ProjectState(
                         name=Path(job.video_path).stem,
@@ -2526,22 +2810,49 @@ class MainWindow(FluentWindow):
                     speech_wav = str(raw_wav)
                     bgm_wav: Optional[Path] = None
 
+                    if _check_cancel():
+                        raise InterruptedError("Stopped by user")
+
                     if snap_use_sep and self.model_manager.is_installed(snap_sep_model):
+                        _emit_step(0.15, "1/6 Separating vocals & BGM...")
                         sep_res = self.separator.separate(
                             raw_wav,
                             ws / "stems",
                             snap_sep_model,
                             self.model_manager.model_dir(snap_sep_model),
+                            progress_cb=lambda p, m: _emit_step(0.15 + 0.15 * (p / 100.0), f"1/6 {m}"),
                         )
                         speech_wav = str(sep_res.vocals_wav)
                         bgm_wav = sep_res.bgm_wav
 
+                    if _check_cancel():
+                        raise InterruptedError("Stopped by user")
+
+                    _emit_step(0.32, "2/6 Transcribing speech...")
                     stt_dir = self.model_manager.model_dir(snap_stt_model)
                     if snap_stt_model.startswith("whisper-"):
-                        segs = self.stt_whisper.transcribe(speech_wav, snap_stt_model, stt_dir, snap_src_lang)
+                        segs = self.stt_whisper.transcribe(
+                            speech_wav,
+                            snap_stt_model,
+                            stt_dir,
+                            snap_src_lang,
+                            progress_cb=lambda p, m: _emit_step(0.32 + 0.16 * (p / 100.0), f"2/6 {m}"),
+                        )
                     else:
-                        segs = self.stt_sensevoice.transcribe(speech_wav, stt_dir, snap_src_lang)
+                        segs = self.stt_sensevoice.transcribe(
+                            speech_wav,
+                            stt_dir,
+                            snap_src_lang,
+                            progress_cb=lambda p, m: _emit_step(0.32 + 0.16 * (p / 100.0), f"2/6 {m}"),
+                        )
 
+                    if not segs:
+                        raise RuntimeError("No speech segments detected in video.")
+
+                    if _check_cancel():
+                        raise InterruptedError("Stopped by user")
+
+                    _emit_step(0.50, f"3/6 Assigning voices ({len(segs)} lines)...")
                     if snap_voice_mode in ("male_only", "female_only"):
                         forced = "male" if snap_voice_mode == "male_only" else "female"
                         v_id = male_v if forced == "male" else female_v
@@ -2550,7 +2861,7 @@ class MainWindow(FluentWindow):
                             s.voice_id = v_id
                             s.gender_source = "forced"
                             s.gender_confidence = 1.0
-                    else:
+                    elif snap_auto_gender:
                         self.gender_engine.detect_for_segments(
                             speech_wav,
                             segs,
@@ -2559,6 +2870,14 @@ class MainWindow(FluentWindow):
                             male_voice=male_v,
                             female_voice=female_v,
                         )
+                    else:
+                        for s in segs:
+                            s.voice_id = female_v if s.gender == "female" else male_v
+
+                    if _check_cancel():
+                        raise InterruptedError("Stopped by user")
+
+                    _emit_step(0.58, f"4/6 Translating {len(segs)} lines ({snap_prov})...")
                     self.translator.translate_segments(
                         segs,
                         provider=snap_prov,
@@ -2566,8 +2885,26 @@ class MainWindow(FluentWindow):
                         model=snap_tr_model,
                         custom_base_url=snap_tr_base_url,
                         offline_gguf_path=self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf",
+                        progress_cb=lambda p, m: _emit_step(0.58 + 0.14 * (p / 100.0), f"4/6 {m}"),
                     )
-                    self.tts_engine.synthesize_segments(segs, ws / "dub", male_v, female_v, target_lang)
+
+                    if _check_cancel():
+                        raise InterruptedError("Stopped by user")
+
+                    _emit_step(0.74, f"5/6 Generating Edge TTS ({len(segs)} lines)...")
+                    self.tts_engine.synthesize_segments(
+                        segs,
+                        ws / "dub",
+                        male_v,
+                        female_v,
+                        target_lang,
+                        progress_cb=lambda p, m: _emit_step(0.74 + 0.14 * (p / 100.0), f"5/6 {m}"),
+                    )
+
+                    if _check_cancel():
+                        raise InterruptedError("Stopped by user")
+
+                    _emit_step(0.90, "6/6 Exporting 48 kHz dubbed MP4...")
                     self.exporter.export(
                         source_video=Path(job.video_path),
                         output_mp4=Path(job.output_path),
@@ -2578,16 +2915,52 @@ class MainWindow(FluentWindow):
                         segments=segs,
                         workspace_dir=ws,
                         bgm_wav=bgm_wav,
+                        ducking_enabled=snap_duck_on,
+                        ducking_threshold_db=snap_duck_db,
+                        ducking_ratio=snap_duck_ratio,
+                        loudnorm_target_lufs=snap_lufs,
                     )
                     job.status = "done"
                     job.message = f"Saved {Path(job.output_path).name}"
+                    done_cnt += 1
+                    cb(int(((pos + 1) / float(total)) * 100), f"[Batch {pos + 1}/{total}] Done: {Path(job.output_path).name}")
+                except InterruptedError:
+                    stopped = True
+                    job.status = "cancelled"
+                    job.message = "Stopped by user"
                 except Exception as exc:
                     job.status = "error"
                     job.message = str(exc)[:180]
-            cb(100, "Batch queue complete.")
-            return True
+                    err_cnt += 1
+                    logger.warning("Batch job failed for %s: %s", job.video_path, exc, exc_info=True)
+                    cb(int(((pos + 1) / float(total)) * 100), f"[Batch {pos + 1}/{total}] Error: {job.message[:80]}")
 
-        self._start_worker(_work, lambda _: self._refresh_batch_table())
+            return {"done": done_cnt, "errors": err_cnt, "total": total, "stopped": stopped}
+
+        def _done(summary) -> None:
+            self._batch_running = False
+            self._set_busy(False)
+            self._refresh_batch_table()
+            if isinstance(summary, dict):
+                d_c = summary.get("done", 0)
+                e_c = summary.get("errors", 0)
+                tot = summary.get("total", 0)
+                was_stopped = bool(summary.get("stopped"))
+                self.batch_progress_bar.setValue(100 if not was_stopped else self.batch_progress_bar.value())
+                if was_stopped:
+                    msg = f"Batch stopped: {d_c}/{tot} completed, {e_c} failed."
+                    self.lbl_batch_status.setText(msg)
+                    InfoBar.warning("Batch Stopped", msg, duration=3500, position=InfoBarPosition.TOP_RIGHT, parent=self)
+                elif e_c > 0:
+                    msg = f"Batch finished with errors: {d_c}/{tot} saved, {e_c} failed (click Run again to retry failed)."
+                    self.lbl_batch_status.setText(msg)
+                    InfoBar.warning("Batch Finished", msg, duration=4500, position=InfoBarPosition.TOP_RIGHT, parent=self)
+                else:
+                    msg = f"Batch complete: {d_c}/{tot} video(s) exported successfully."
+                    self.lbl_batch_status.setText(msg)
+                    InfoBar.success("Batch Complete", msg, duration=4000, position=InfoBarPosition.TOP_RIGHT, parent=self)
+
+        self._start_worker(_work, _done)
 
     # ------------------------------------------------------------------ Dialogs & Logging
     def _on_background_model_downloaded(self, model_id: str) -> None:
