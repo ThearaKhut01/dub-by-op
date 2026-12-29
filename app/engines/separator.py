@@ -75,6 +75,64 @@ def _istft_stereo(spec: np.ndarray, n_fft: int, hop_length: int, length: int) ->
     return np.clip(out, -1.0, 1.0)
 
 
+def _resolve_mdx_params(onnx_path: Path, dim_f: int, dim_t: int) -> Tuple[int, int, float]:
+    """Return official UVR5 (n_fft, hop_length, compensate) for MDX-Net ONNX models.
+
+    Kim_Vocal_2.onnx (dim_f=3072, dim_t=256) was trained with n_fft=7680, hop_length=1024,
+    and amplitude compensation 1.009. Using n_fft=6144 shifts every frequency bin by 25%
+    and leaves audible original speech in the subtracted BGM stem.
+    """
+    name = onnx_path.name.lower()
+    hop_length = 1024
+    if "kim_vocal_2" in name or "kim_vocal_1" in name or "voc_ft" in name:
+        return 7680, hop_length, 1.009
+    if dim_f == 3072 and dim_t == 256:
+        return 7680, hop_length, 1.009
+    if dim_f == 2048:
+        return 6144, hop_length, 1.009
+    return max(6144, dim_f * 2), hop_length, 1.009
+
+
+def _suppress_residual_vocal_bleed(
+    bgm: np.ndarray,
+    vocals: np.ndarray,
+    sr: int = 44100,
+) -> np.ndarray:
+    """Suppress faint residual original voice/reverb left in BGM after linear MDX-Net subtraction.
+
+    Uses a smooth stereo-linked Wiener mask ONLY on time-frequency bins where the extracted
+    vocal stem clearly dominates the BGM stem (P_v > 1.5 * P_b), leaving music-only sections
+    and stereo imaging untouched (gain = 1.0).
+    """
+    if bgm.shape[1] < 2048:
+        return bgm
+    n_fft = 2048
+    hop = 512
+    spec_b = _stft_stereo(bgm, n_fft=n_fft, hop_length=hop)
+    spec_v = _stft_stereo(vocals, n_fft=n_fft, hop_length=hop)
+
+    pow_b = np.mean(np.abs(spec_b) ** 2, axis=0)
+    pow_v = np.mean(np.abs(spec_v) ** 2, axis=0)
+
+    ratio = pow_v / (pow_b + 1e-10)
+    alpha = np.clip((ratio - 1.5) / 4.5, 0.0, 1.0) * 2.2
+
+    # 5-frame (~58ms) temporal smoothing catches consonant attacks and short vocal reverb tails
+    k = 5
+    if alpha.shape[1] >= k:
+        pad = np.pad(alpha, ((0, 0), (k // 2, k // 2)), mode="edge")
+        alpha = sum(pad[:, i : i + alpha.shape[1]] for i in range(k)) / float(k)
+
+    # Gently restrict suppression to human speech + sibilance band (80 Hz - 12 kHz)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / float(sr))
+    band = np.clip((freqs - 60.0) / 60.0, 0.0, 1.0) * np.clip((13000.0 - freqs) / 2000.0, 0.0, 1.0)
+    alpha_band = alpha * band[:, None]
+
+    gain = np.clip(pow_b / (pow_b + alpha_band * pow_v + 1e-10), 0.06, 1.0).astype(np.float32)
+    cleaned = _istft_stereo(spec_b * gain[None, :, :], n_fft=n_fft, hop_length=hop, length=bgm.shape[1])
+    return np.clip(cleaned, -1.0, 1.0)
+
+
 class VocalSeparator:
     """Separates clean vocals.wav and music_sfx.wav using ONNX MDX-Net or optional HTDemucs."""
 
@@ -176,13 +234,17 @@ class VocalSeparator:
         shape = inp.shape  # Typically [batch, 4, dim_f, dim_t], e.g. [1, 4, 3072, 256]
         dim_f = int(shape[2]) if isinstance(shape[2], int) and shape[2] > 0 else 3072
         dim_t = int(shape[3]) if isinstance(shape[3], int) and shape[3] > 0 else 256
-        n_fft = 6144 if dim_f <= 3072 else (dim_f * 2)
-        hop_length = 1024
+        n_fft, hop_length, compensate = _resolve_mdx_params(onnx_path, dim_f, dim_t)
 
         total_len = stereo.shape[1]
         chunk_samples = (dim_t - 1) * hop_length
-        overlap = hop_length * 32
-        step = max(hop_length, chunk_samples - overlap)
+        trim = n_fft // 2
+        gen_size = max(hop_length * 16, chunk_samples - 2 * trim)
+        overlap = min(hop_length * 8, gen_size // 8)
+        step = max(hop_length, gen_size - overlap)
+
+        # Pad both sides by `trim` so boundary STFT edge artifacts are completely discarded
+        padded_stereo = np.pad(stereo, ((0, 0), (trim, trim + chunk_samples)), mode="constant")
 
         vocals_acc = np.zeros_like(stereo, dtype=np.float32)
         weight_acc = np.zeros(total_len, dtype=np.float32)
@@ -191,11 +253,9 @@ class VocalSeparator:
         total_chunks = len(starts)
 
         for idx, start in enumerate(starts):
-            end = min(start + chunk_samples, total_len)
-            chunk = stereo[:, start:end]
-            actual = chunk.shape[1]
-            if actual < chunk_samples:
-                chunk = np.pad(chunk, ((0, 0), (0, chunk_samples - actual)), mode="constant")
+            chunk = padded_stereo[:, start : start + chunk_samples]
+            if chunk.shape[1] < chunk_samples:
+                chunk = np.pad(chunk, ((0, 0), (0, chunk_samples - chunk.shape[1])), mode="constant")
 
             spec = _stft_stereo(chunk, n_fft=n_fft, hop_length=hop_length)  # (2, n_fft//2+1, T)
             spec_crop = spec[:, :dim_f, :dim_t]
@@ -225,33 +285,43 @@ class VocalSeparator:
             pred_spec[1, :dim_f, :t_lim] = y[2, :, :t_lim] + 1j * y[3, :, :t_lim]
 
             chunk_vocals = _istft_stereo(pred_spec, n_fft=n_fft, hop_length=hop_length, length=chunk_samples)
-            chunk_vocals = chunk_vocals[:, :actual]
+            # Keep only the clean interior [trim : trim + gen_size] free of edge distortion
+            valid_end = min(start + gen_size, total_len)
+            actual = valid_end - start
+            valid_vocals = chunk_vocals[:, trim : trim + actual]
 
-            # Triangular crossfade weight to avoid boundary clicks
+            # Smooth crossfade across chunk overlap to avoid seam clicks
             w = np.ones(actual, dtype=np.float32)
-            fade = min(overlap // 2, actual // 4)
+            fade = min(overlap, actual // 4)
             if fade > 0:
                 if start > 0:
                     w[:fade] = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-                if end < total_len:
+                if valid_end < total_len:
                     w[-fade:] = np.linspace(1.0, 0.0, fade, dtype=np.float32)
 
-            vocals_acc[:, start:end] += chunk_vocals * w[None, :]
-            weight_acc[start:end] += w
+            vocals_acc[:, start:valid_end] += valid_vocals * w[None, :]
+            weight_acc[start:valid_end] += w
 
             if progress_cb:
-                pct = 10 + int(85 * (idx + 1) / max(1, total_chunks))
+                pct = 10 + int(82 * (idx + 1) / max(1, total_chunks))
                 progress_cb(pct, f"Separating vocals ({idx + 1}/{total_chunks}) on {self._device_used.upper()}...")
 
-        vocals = vocals_acc / np.maximum(weight_acc[None, :], 1e-8)
+            if valid_end >= total_len:
+                break
+
+        vocals = (vocals_acc / np.maximum(weight_acc[None, :], 1e-8)) * float(compensate)
         vocals = np.clip(vocals, -1.0, 1.0)
-        bgm = np.clip(stereo - vocals, -1.0, 1.0)
+        bgm_raw = np.clip(stereo - vocals, -1.0, 1.0)
+
+        if progress_cb:
+            progress_cb(95, "Cleaning residual vocal bleed from BGM stem...")
+        bgm = _suppress_residual_vocal_bleed(bgm_raw, vocals, sr=sr)
 
         sf.write(str(vocals_path), vocals.T, sr, subtype="PCM_16")
         sf.write(str(bgm_path), bgm.T, sr, subtype="PCM_16")
 
         if progress_cb:
-            progress_cb(100, f"Vocal separation complete ({orig_sr}->{sr} Hz, {self._device_used.upper()}).")
+            progress_cb(100, f"Vocal separation complete ({orig_sr}->{sr} Hz, n_fft={n_fft}, {self._device_used.upper()}).")
 
         return SeparationResult(
             vocals_wav=vocals_path,
