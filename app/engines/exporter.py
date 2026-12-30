@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -596,6 +597,7 @@ class VideoExporter:
         ducking_ratio: float = 6.0,
         loudnorm_target_lufs: float = -16.0,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> Path:
         ffmpeg = find_ffmpeg(self.custom_ffmpeg)
         cw, ch = resolve_canvas_dimensions(design.canvas_preset, src_w, src_h)
@@ -634,14 +636,21 @@ class VideoExporter:
         output_mp4.parent.mkdir(parents=True, exist_ok=True)
 
         last_err = ""
+        err_log = Path(workspace_dir) / "_ffmpeg_export.err.log"
         for enc in encoders_to_try:
+            if cancel_cb is not None and cancel_cb():
+                raise InterruptedError("Stopped by user")
             if progress_cb:
                 progress_cb(15, f"Exporting {cw}x{ch} MP4 using {enc}...")
             cmd = [
                 ffmpeg,
                 "-y",
-                "-v",
+                "-hide_banner",
+                "-loglevel",
                 "error",
+                "-progress",
+                "pipe:1",
+                "-nostats",
                 *plan.input_args,
                 "-filter_complex",
                 plan.filter_complex,
@@ -660,12 +669,82 @@ class VideoExporter:
                 "+faststart",
                 str(output_mp4),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
-            if proc.returncode == 0:
+            err_fh = None
+            try:
+                err_fh = open(err_log, "w", encoding="utf-8", errors="replace")
+                stderr_target: object = err_fh
+            except OSError:
+                stderr_target = subprocess.PIPE
+            proc: Optional[subprocess.Popen] = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_target,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                last_emit = -1
+                last_emit_t = 0.0
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        if cancel_cb is not None and cancel_cb():
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=5)
+                            output_mp4.unlink(missing_ok=True)
+                            raise InterruptedError("Stopped by user")
+                        line = raw_line.strip()
+                        if line.startswith("out_time_us=") and duration > 0 and progress_cb:
+                            try:
+                                t_sec = float(line.split("=", 1)[1]) / 1_000_000.0
+                            except (ValueError, IndexError):
+                                continue
+                            frac = max(0.0, min(1.0, t_sec / duration))
+                            pct = 15 + int(84 * frac)
+                            now = time.monotonic()
+                            if pct > last_emit and (pct - last_emit >= 1 or now - last_emit_t >= 0.5):
+                                last_emit = pct
+                                last_emit_t = now
+                                progress_cb(pct, f"Exporting {cw}x{ch} MP4 using {enc}... {pct}%")
+                    rc = proc.wait()
+                except InterruptedError:
+                    raise
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                if err_fh is not None:
+                    try:
+                        err_fh.close()
+                    except Exception:
+                        pass
+            if rc == 0:
                 if progress_cb:
                     progress_cb(100, f"Export complete ({enc}): {output_mp4.name}")
+                err_log.unlink(missing_ok=True)
                 return output_mp4
-            last_err = proc.stderr.strip()
+            err_text = ""
+            if err_fh is not None:
+                try:
+                    err_text = err_log.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    err_text = ""
+            elif proc is not None and proc.stderr is not None:
+                try:
+                    err_text = proc.stderr.read().strip()
+                except Exception:
+                    err_text = ""
+            last_err = err_text or f"ffmpeg exited with code {rc}"
             logger.warning("FFmpeg export failed with %s (%s); trying fallback encoder.", enc, last_err[:240])
 
         raise RuntimeError(f"FFmpeg export failed: {last_err}")

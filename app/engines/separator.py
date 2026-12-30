@@ -179,13 +179,17 @@ class VocalSeparator:
         model_id: str,
         model_dir: Path,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> SeparationResult:
         output_dir.mkdir(parents=True, exist_ok=True)
         vocals_path = output_dir / "voices.wav"
         bgm_path = output_dir / "music_sfx.wav"
 
+        if cancel_cb is not None and cancel_cb():
+            raise InterruptedError("Stopped by user")
+
         if model_id == "htdemucs-6s":
-            return self._separate_htdemucs(input_wav, vocals_path, bgm_path, progress_cb)
+            return self._separate_htdemucs(input_wav, vocals_path, bgm_path, progress_cb, cancel_cb)
 
         onnx_files = list(model_dir.glob("*.onnx")) if model_dir.exists() else []
         if not onnx_files:
@@ -193,7 +197,7 @@ class VocalSeparator:
                 f"MDX-Net ONNX model not found in {model_dir}. Download 'UVR MDX-Net Kim Vocal 2' in Model Manager."
             )
 
-        return self._separate_mdx_onnx(input_wav, vocals_path, bgm_path, onnx_files[0], progress_cb)
+        return self._separate_mdx_onnx(input_wav, vocals_path, bgm_path, onnx_files[0], progress_cb, cancel_cb)
 
     def _separate_mdx_onnx(
         self,
@@ -202,6 +206,7 @@ class VocalSeparator:
         bgm_path: Path,
         onnx_path: Path,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> SeparationResult:
         if progress_cb:
             progress_cb(5, "Loading MDX-Net ONNX vocal separator...")
@@ -253,6 +258,8 @@ class VocalSeparator:
         total_chunks = len(starts)
 
         for idx, start in enumerate(starts):
+            if cancel_cb is not None and cancel_cb():
+                raise InterruptedError("Stopped by user")
             chunk = padded_stereo[:, start : start + chunk_samples]
             if chunk.shape[1] < chunk_samples:
                 chunk = np.pad(chunk, ((0, 0), (0, chunk_samples - chunk.shape[1])), mode="constant")
@@ -336,7 +343,10 @@ class VocalSeparator:
         vocals_path: Path,
         bgm_path: Path,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> SeparationResult:
+        if cancel_cb is not None and cancel_cb():
+            raise InterruptedError("Stopped by user")
         try:
             import torch  # type: ignore
             from demucs.apply import apply_model  # type: ignore

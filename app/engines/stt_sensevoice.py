@@ -326,12 +326,7 @@ class SenseVoiceSTTEngine:
             chunks.append(VADChunk(s, audio[s:].copy(), sample_rate))
         return chunks
 
-    def _decode_chunk(self, model_dir: Path, chunk: VADChunk, language: str) -> Tuple[str, str, List[str]]:
-        rec = self._get_recognizer(model_dir, language=language)
-        stream = rec.create_stream()
-        stream.accept_waveform(chunk.sample_rate, chunk.samples)
-        rec.decode_stream(stream)
-        res = stream.result
+    def _parse_result(self, res: object, language: str) -> Tuple[str, str, List[str]]:
         raw_text = getattr(res, "text", "") or ""
         res_lang = getattr(res, "lang", "") or ""
         # sherpa-onnx may expose lang as "<|zh|>" or "zh"
@@ -339,18 +334,80 @@ class SenseVoiceSTTEngine:
         text, parsed_lang, tags = parse_sensevoice_output(raw_text, explicit_lang=res_lang)
         return text, parsed_lang or ("" if language == "auto" else language), tags
 
+    def _decode_chunk(self, model_dir: Path, chunk: VADChunk, language: str) -> Tuple[str, str, List[str]]:
+        rec = self._get_recognizer(model_dir, language=language)
+        stream = rec.create_stream()
+        stream.accept_waveform(chunk.sample_rate, chunk.samples)
+        rec.decode_stream(stream)
+        return self._parse_result(stream.result, language)
+
+    def _decode_chunks(
+        self,
+        model_dir: Path,
+        vad_chunks: List[VADChunk],
+        language: str,
+        progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
+    ) -> List[Tuple[str, str, List[str]]]:
+        """Decode VAD chunks using sherpa-onnx batched decode_streams when available, with a
+        per-chunk fallback so older runtime builds keep working."""
+        total = len(vad_chunks)
+        if not vad_chunks:
+            return []
+        rec = self._get_recognizer(model_dir, language=language)
+        if total > 1 and hasattr(rec, "decode_streams"):
+            try:
+                batch_size = 8
+                batched: List[Tuple[str, str, List[str]]] = []
+                for start in range(0, total, batch_size):
+                    if cancel_cb is not None and cancel_cb():
+                        raise InterruptedError("Stopped by user")
+                    group = vad_chunks[start : start + batch_size]
+                    streams = []
+                    for chunk in group:
+                        st = rec.create_stream()
+                        st.accept_waveform(chunk.sample_rate, chunk.samples)
+                        streams.append(st)
+                    rec.decode_streams(streams)
+                    for st in streams:
+                        batched.append(self._parse_result(st.result, language))
+                    if progress_cb:
+                        done = min(total, start + len(group))
+                        progress_cb(20 + int(60 * done / max(1, total)), f"SenseVoice decoding ({done}/{total})...")
+                if len(batched) == total:
+                    return batched
+            except InterruptedError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Batched SenseVoice decode failed (%s); falling back per chunk.", exc)
+
+        results: List[Tuple[str, str, List[str]]] = []
+        for idx, chunk in enumerate(vad_chunks):
+            if cancel_cb is not None and cancel_cb():
+                raise InterruptedError("Stopped by user")
+            results.append(self._decode_chunk(model_dir, chunk, language=language))
+            if progress_cb:
+                pct = 20 + int(60 * (idx + 1) / max(1, total))
+                progress_cb(pct, f"SenseVoice decoding ({idx + 1}/{total})...")
+        return results
+
     def transcribe(
         self,
         audio_path: str,
         model_dir: Path,
         language: str = "auto",
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> List[DubSegment]:
+        if cancel_cb is not None and cancel_cb():
+            raise InterruptedError("Stopped by user")
         if progress_cb:
             progress_cb(5, "Decoding 16 kHz mono audio for SenseVoiceSmall...")
         audio = decode_audio_16k_mono_f32(audio_path)
         if audio.size == 0:
             return []
+        if cancel_cb is not None and cancel_cb():
+            raise InterruptedError("Stopped by user")
 
         if progress_cb:
             progress_cb(15, "Running Silero VAD speech segmentation...")
@@ -358,21 +415,28 @@ class SenseVoiceSTTEngine:
         if not vad_chunks:
             return []
 
-        decoded: List[DecodedChunk] = []
-        total = len(vad_chunks)
-        for idx, chunk in enumerate(vad_chunks):
-            text, lang, tags = self._decode_chunk(model_dir, chunk, language=language)
-            decoded.append(DecodedChunk(chunk=chunk, text=text, language=lang, tags=tags))
-            if progress_cb:
-                pct = 20 + int(60 * (idx + 1) / max(1, total))
-                progress_cb(pct, f"SenseVoice decoding ({idx + 1}/{total})...")
+        decoded_tuples = self._decode_chunks(
+            model_dir, vad_chunks, language, progress_cb=progress_cb, cancel_cb=cancel_cb
+        )
+        decoded: List[DecodedChunk] = [
+            DecodedChunk(chunk=chunk, text=text, language=lang, tags=tags)
+            for chunk, (text, lang, tags) in zip(vad_chunks, decoded_tuples)
+        ]
 
         if (language or "auto").lower() == "auto":
             if progress_cb:
                 progress_cb(85, "Checking majority language consistency...")
+            if cancel_cb is not None and cancel_cb():
+                raise InterruptedError("Stopped by user")
+
+            def _redecode(c: VADChunk, forced_lang: str) -> Tuple[str, str, List[str]]:
+                if cancel_cb is not None and cancel_cb():
+                    raise InterruptedError("Stopped by user")
+                return self._decode_chunk(model_dir, c, language=forced_lang)
+
             decoded, _ = apply_majority_language_redecode(
                 decoded,
-                lambda c, forced_lang: self._decode_chunk(model_dir, c, language=forced_lang),
+                _redecode,
                 majority_threshold=0.60,
             )
 

@@ -635,13 +635,19 @@ class TranslationEngine:
         batch_size: int = 12,
         explicit_keys: Optional[List[str]] = None,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> List[DubSegment]:
         if not segments:
             return segments
 
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         total = len(segments)
-        for start in range(0, total, batch_size):
-            batch = segments[start : start + batch_size]
+        norm_prov = (provider or "gemini").strip().lower()
+        is_km = target_lang.lower().startswith("km")
+        batch_list = [segments[start : start + batch_size] for start in range(0, total, batch_size)]
+
+        def _process_batch(batch: List[DubSegment]) -> List[Tuple[DubSegment, str, str]]:
             src_lines = [s.source_text for s in batch]
             translated = self.translate_batch(
                 src_lines,
@@ -653,15 +659,14 @@ class TranslationEngine:
                 strict_retry=False,
                 explicit_keys=explicit_keys,
             )
-
+            rows: List[Tuple[DubSegment, str, str]] = []
             for seg, out_text in zip(batch, translated):
-                seg.translated_text = out_text
-                seg.leak_warning = ""
-                if target_lang.lower().startswith("km"):
+                leak = ""
+                if is_km:
                     clean, leaked = verify_khmer_script_clean(out_text)
                     if not clean:
-                        if (provider or "").strip().lower() == "google_translate":
-                            seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked[:8])}"
+                        if norm_prov == "google_translate":
+                            leak = f"Mixed-script leak detected: {''.join(leaked[:8])}"
                         else:
                             # Auto-retry single leaked line with strict anti-leak prompt on LLM providers
                             try:
@@ -675,15 +680,57 @@ class TranslationEngine:
                                     strict_retry=True,
                                     explicit_keys=explicit_keys,
                                 )[0]
-                                seg.translated_text = retry_out
+                                out_text = retry_out
                                 clean2, leaked2 = verify_khmer_script_clean(retry_out)
                                 if not clean2:
-                                    seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked2[:8])}"
+                                    leak = f"Mixed-script leak detected: {''.join(leaked2[:8])}"
                             except Exception:
-                                seg.leak_warning = f"Mixed-script leak detected: {''.join(leaked[:8])}"
+                                leak = f"Mixed-script leak detected: {''.join(leaked[:8])}"
+                rows.append((seg, out_text, leak))
+            return rows
 
-            if progress_cb:
-                done = min(total, start + len(batch))
-                progress_cb(int(done / total * 100), f"Translated {done}/{total} lines ({provider})...")
+        # Remote LLM/API providers batch independently, so multiple batches can run in parallel
+        # while result order is restored below. Local/offline providers stay sequential.
+        parallel_providers = {"gemini", "openai", "custom_openai", "local_web_api"}
+        workers = min(4, len(batch_list)) if norm_prov in parallel_providers and len(batch_list) > 1 else 1
 
+        ordered_rows: List[Tuple[DubSegment, str, str]] = []
+        done_lines = 0
+        if workers <= 1:
+            for batch in batch_list:
+                if cancel_cb is not None and cancel_cb():
+                    raise InterruptedError("Stopped by user")
+                rows = _process_batch(batch)
+                ordered_rows.extend(rows)
+                done_lines += len(batch)
+                if progress_cb:
+                    done = min(total, done_lines)
+                    progress_cb(int(done / total * 100), f"Translated {done}/{total} lines ({provider})...")
+        else:
+            results_by_idx: Dict[int, List[Tuple[DubSegment, str, str]]] = {}
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="translate")
+            try:
+                futures = {pool.submit(_process_batch, batch): idx for idx, batch in enumerate(batch_list)}
+                for fut in as_completed(futures):
+                    if cancel_cb is not None and cancel_cb():
+                        raise InterruptedError("Stopped by user")
+                    idx = futures[fut]
+                    rows = fut.result()
+                    results_by_idx[idx] = rows
+                    done_lines += len(batch_list[idx])
+                    if progress_cb:
+                        done = min(total, done_lines)
+                        progress_cb(int(done / total * 100), f"Translated {done}/{total} lines ({provider})...")
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            pool.shutdown(wait=True)
+            for idx in range(len(batch_list)):
+                ordered_rows.extend(results_by_idx[idx])
+
+        for seg, out_text, leak in ordered_rows:
+            seg.translated_text = out_text
+            seg.leak_warning = leak
         return segments

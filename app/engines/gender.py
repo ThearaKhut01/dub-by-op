@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -319,10 +320,13 @@ class GenderClassifierEngine:
         male_voice: str = VoiceCatalog.KM_MALE.value,
         female_voice: str = VoiceCatalog.KM_FEMALE.value,
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> List[DubSegment]:
         """Classify Male/Female for every segment immediately after STT or on 'Auto-detect all'."""
         if not segments:
             return segments
+        if cancel_cb is not None and cancel_cb():
+            raise InterruptedError("Stopped by user")
 
         if progress_cb:
             progress_cb(5, "Decoding clean audio for Male/Female voice detection...")
@@ -332,32 +336,69 @@ class GenderClassifierEngine:
 
         raw_votes: List[GenderVote] = []
         total = len(segments)
-        for i, seg in enumerate(segments):
+        clips: List[np.ndarray] = []
+        for seg in segments:
             s_idx = max(0, int(seg.start * sr))
             e_idx = min(len(audio), int(seg.end * sr))
-            clip = audio[s_idx:e_idx]
+            clips.append(audio[s_idx:e_idx])
 
+        # Preload the ONNX session once so worker threads never race on lazy model init.
+        if model_id == "ecapa-tdnn-gender":
+            try:
+                self._load_ecapa_onnx(m_dir)
+            except Exception as exc:
+                logger.warning("ECAPA-TDNN preload failed (%s); will fall back per clip.", exc)
+
+        def _classify_one(clip: np.ndarray) -> GenderVote:
             if clip.size < int(MIN_UTTERANCE_SEC * sr):
-                vote = GenderVote(gender=None, confidence=0.0, source="default")
-            elif model_id == "wav2vec2-xlsr53-gender":
+                return GenderVote(gender=None, confidence=0.0, source="default")
+            if model_id == "wav2vec2-xlsr53-gender":
                 try:
-                    vote = self._predict_wav2vec2(clip, m_dir)
+                    return self._predict_wav2vec2(clip, m_dir)
                 except Exception as exc:
-                    logger.warning("Wav2Vec2 unavailable (%s); falling back to F0 pitch.", exc)
-                    vote = classify_by_f0_pitch(clip, sample_rate=sr)
-            elif model_id == "ecapa-tdnn-gender":
+                    logger.warning("Wav2Vec2 unavailable (%s); falling back F0 pitch.", exc)
+                    return classify_by_f0_pitch(clip, sample_rate=sr)
+            if model_id == "ecapa-tdnn-gender":
                 try:
-                    vote = self._predict_ecapa(clip, m_dir)
+                    return self._predict_ecapa(clip, m_dir)
                 except Exception as exc:
-                    logger.warning("ECAPA-TDNN failed (%s); falling back to F0 pitch.", exc)
-                    vote = classify_by_f0_pitch(clip, sample_rate=sr)
-            else:
-                vote = classify_by_f0_pitch(clip, sample_rate=sr)
+                    logger.warning("ECAPA-TDNN failed (%s); falling back F0 pitch.", exc)
+                    return classify_by_f0_pitch(clip, sample_rate=sr)
+            return classify_by_f0_pitch(clip, sample_rate=sr)
 
-            raw_votes.append(vote)
-            if progress_cb:
-                pct = 10 + int(80 * (i + 1) / max(1, total))
-                progress_cb(pct, f"Detecting voice gender ({i + 1}/{total})...")
+        # wav2vec2 is a stateful torch module; keep it sequential. ONNX ECAPA / F0 are safe in a small pool.
+        workers = (
+            1
+            if model_id == "wav2vec2-xlsr53-gender"
+            else min(3, max(1, os.cpu_count() or 1), total)
+        )
+        if workers > 1 and total > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            votes: List[Optional[GenderVote]] = [None] * total
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gender") as pool:
+                fut_map = {pool.submit(_classify_one, clips[i]): i for i in range(total)}
+                done = 0
+                for fut in as_completed(fut_map):
+                    if cancel_cb is not None and cancel_cb():
+                        for pending in fut_map:
+                            pending.cancel()
+                        raise InterruptedError("Stopped by user")
+                    i = fut_map[fut]
+                    votes[i] = fut.result()
+                    done += 1
+                    if progress_cb:
+                        pct = 10 + int(80 * done / max(1, total))
+                        progress_cb(pct, f"Detecting voice gender ({done}/{total})...")
+            raw_votes = [v for v in votes if v is not None]
+        else:
+            for i, clip in enumerate(clips):
+                if cancel_cb is not None and cancel_cb():
+                    raise InterruptedError("Stopped by user")
+                raw_votes.append(_classify_one(clip))
+                if progress_cb:
+                    pct = 10 + int(80 * (i + 1) / max(1, total))
+                    progress_cb(pct, f"Detecting voice gender ({i + 1}/{total})...")
 
         resolved = fill_undecided_with_nearest_neighbor(segments, raw_votes)
         for seg, vote in zip(segments, resolved):

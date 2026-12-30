@@ -101,6 +101,79 @@ def test_gemini_503_high_demand_retries_same_model_only(monkeypatch):
     assert len(attempts) == 3
 
 
+def test_translate_segments_runs_batches_in_parallel_and_preserves_order():
+    import threading
+    import time
+
+    store = CredentialKeyStore(service_name="DubByOP_Test_Parallel")
+    store._keyring_available = False
+    pool = KeyPoolManager(store=store)
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def fake_post(url: str, payload: dict, headers: dict):
+        nonlocal active, max_active
+        prompt_text = payload["contents"][0]["parts"][0]["text"]
+        input_json = prompt_text.split("Input JSON:\n", 1)[1]
+        lines = json.loads(input_json)
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.25)
+        finally:
+            with lock:
+                active -= 1
+        translated = [f"បកប្រែ {ln}" for ln in lines]
+        return {"candidates": [{"content": {"parts": [{"text": json.dumps(translated, ensure_ascii=False)}]}}]}
+
+    engine = TranslationEngine(key_pool=pool, request_fn=fake_post)
+    segs = [
+        DubSegment(id=f"seg{i}", index=i, start=float(i), end=float(i + 1), source_text=f"Line {i}")
+        for i in range(9)
+    ]
+    t0 = time.perf_counter()
+    out = engine.translate_segments(
+        segs,
+        provider="gemini",
+        target_lang="km",
+        batch_size=3,
+        explicit_keys=["AIzaSy_PARALLEL_KEY"],
+    )
+    elapsed = time.perf_counter() - t0
+    assert max_active >= 2
+    assert elapsed < 0.7  # 3 serial batches would take >= 0.75s
+    assert [s.translated_text for s in out] == [f"បកប្រែ Line {i}" for i in range(9)]
+    assert all(s.leak_warning == "" for s in out)
+
+
+def test_translate_segments_cancel_raises_before_network():
+    import pytest
+
+    store = CredentialKeyStore(service_name="DubByOP_Test_Cancel")
+    store._keyring_available = False
+    pool = KeyPoolManager(store=store)
+    calls = []
+
+    def fake_post(url: str, payload: dict, headers: dict):
+        calls.append(url)
+        return {"candidates": []}
+
+    engine = TranslationEngine(key_pool=pool, request_fn=fake_post)
+    segs = [DubSegment(id="c1", index=0, source_text="Hello")]
+    with pytest.raises(InterruptedError):
+        engine.translate_segments(
+            segs,
+            provider="gemini",
+            target_lang="km",
+            explicit_keys=["AIzaSy_CANCEL_KEY"],
+            cancel_cb=lambda: True,
+        )
+    assert calls == []
+
+
 def test_web_gemini_prompt_parse_and_apply():
     from app.engines.translator import (
         apply_web_gemini_reply,

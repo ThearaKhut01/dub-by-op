@@ -582,17 +582,10 @@ class EdgeTTSEngine:
         return find_ffmpeg(self.custom_ffmpeg)
 
     def _check_audible(self, audio_path: Path) -> Tuple[bool, float]:
-        """Decode clip to check audible peak/RMS and exact duration."""
-        try:
-            info = probe_media(str(audio_path), custom_ffmpeg=self.custom_ffmpeg)
-            if info.duration <= 0.02:
-                return False, 0.0
-        except Exception:
-            return False, 0.0
-
-        # Quick decode check via ffmpeg -> pcm_s16le
+        """Decode clip to check audible peak and duration in one ffmpeg pass (no temp files)."""
         cmd = [
             self._ffmpeg(),
+            "-nostdin",
             "-v",
             "error",
             "-i",
@@ -605,12 +598,18 @@ class EdgeTTSEngine:
             "s16le",
             "pipe:1",
         ]
-        proc = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            return False, 0.0
         if proc.returncode != 0 or len(proc.stdout) < 64:
             return False, 0.0
         samples = np.frombuffer(proc.stdout, dtype=np.int16)
-        peak = int(np.max(np.abs(samples))) if samples.size > 0 else 0
-        return (peak >= SPLIT_MIN_PEAK_INT16), float(info.duration)
+        if samples.size == 0:
+            return False, 0.0
+        peak = int(np.max(np.abs(samples)))
+        duration = float(samples.size) / 16000.0
+        return (duration > 0.02 and peak >= SPLIT_MIN_PEAK_INT16), duration
 
     def _trim_and_fit_to_mp3(
         self,
@@ -619,77 +618,84 @@ class EdgeTTSEngine:
         slot_duration: float,
         already_trimmed: bool = False,
     ) -> float:
-        """Decode source audio once, apply a single conservative onset-preserving trim (unless
-        already cleanly padded by batch splitting), apply local FFmpeg atempo once, and encode MP3."""
+        """Decode source audio to float PCM in one ffmpeg pipe, apply a single conservative
+        onset-preserving trim (unless already cleanly padded by batch splitting), apply local
+        FFmpeg atempo once, and encode MP3 directly from stdin (no temp WAV round-trips)."""
         ffmpeg = self._ffmpeg()
-        work_wav = out_mp3.with_suffix(".work.wav")
         out_mp3.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(src_audio),
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "1",
-                    str(work_wav),
-                ],
-                check=True,
-                creationflags=CREATE_NO_WINDOW,
+        sr = 44100
+        decode_cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(src_audio),
+            "-ac",
+            "1",
+            "-ar",
+            str(sr),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ]
+        dec = subprocess.run(decode_cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+        if dec.returncode != 0 or len(dec.stdout) < 4:
+            err = dec.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg decode failed for {src_audio.name}: {err[:200]}")
+        samples = np.frombuffer(dec.stdout, dtype="<f4").astype(np.float32, copy=False)
+
+        if not already_trimmed:
+            samples = trim_audio_preserve_onset(
+                samples,
+                sample_rate=sr,
+                onset_peak_db=TRIM_ONSET_PEAK_DB,
+                offset_peak_db=TRIM_OFFSET_PEAK_DB,
+                lead_pad_ms=TRIM_LEAD_PAD_MS,
+                trail_pad_ms=TRIM_TRAIL_PAD_MS,
             )
 
-            samples, sr = sf.read(str(work_wav), dtype="float32")
-            if samples.ndim > 1:
-                samples = np.mean(samples, axis=1).astype(np.float32)
+        peak_int16 = float(np.max(np.abs(samples))) * 32767.0 if samples.size > 0 else 0.0
+        raw_dur = float(samples.size) / float(sr)
+        if peak_int16 < SPLIT_MIN_PEAK_INT16 or raw_dur <= 0.02:
+            raise RuntimeError("Trimmed TTS clip is silent or empty.")
 
-            if not already_trimmed:
-                samples = trim_audio_preserve_onset(
-                    samples,
-                    sample_rate=sr,
-                    onset_peak_db=TRIM_ONSET_PEAK_DB,
-                    offset_peak_db=TRIM_OFFSET_PEAK_DB,
-                    lead_pad_ms=TRIM_LEAD_PAD_MS,
-                    trail_pad_ms=TRIM_TRAIL_PAD_MS,
-                )
-                sf.write(str(work_wav), samples, sr, subtype="PCM_16")
-
-            peak_int16 = float(np.max(np.abs(samples))) * 32767.0 if samples.size > 0 else 0.0
-            raw_dur = float(len(samples)) / float(sr) if sr > 0 else 0.0
-            if peak_int16 < SPLIT_MIN_PEAK_INT16 or raw_dur <= 0.02:
-                raise RuntimeError("Trimmed TTS clip is silent or empty.")
-
-            speed = compute_atempo_speed(raw_dur, slot_duration, self.base_speed, self.max_speed)
-            af = build_atempo_filter_chain(speed)
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(work_wav),
-                    "-af",
-                    af,
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "128k",
-                    str(out_mp3),
-                ],
-                check=True,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        finally:
-            work_wav.unlink(missing_ok=True)
+        speed = compute_atempo_speed(raw_dur, slot_duration, self.base_speed, self.max_speed)
+        af = build_atempo_filter_chain(speed)
+        encode_cmd = [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            str(sr),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-af",
+            af,
+            "-ar",
+            str(sr),
+            "-ac",
+            "1",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            str(out_mp3),
+        ]
+        enc = subprocess.run(
+            encode_cmd,
+            input=np.ascontiguousarray(samples, dtype="<f4").tobytes(),
+            capture_output=True,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if enc.returncode != 0:
+            err = enc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg encode failed for {out_mp3.name}: {err[:200]}")
 
         final_info = probe_media(str(out_mp3), custom_ffmpeg=self.custom_ffmpeg)
         return float(final_info.duration)
@@ -711,25 +717,74 @@ class EdgeTTSEngine:
         # Versioned cache key storing the ORIGINAL, UNMODIFIED Edge-TTS MP3 bytes
         raw_cache_key = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
         cached_raw_mp3 = self.cache_dir / f"{raw_cache_key}.mp3"
+        ok_stamp = cached_raw_mp3.with_name(cached_raw_mp3.name + ".ok")
 
         if cached_raw_mp3.exists() and cached_raw_mp3.stat().st_size > 100:
-            audible, _ = self._check_audible(cached_raw_mp3)
-            if not audible:
-                cached_raw_mp3.unlink(missing_ok=True)
+            # A validated raw clip keeps its .ok stamp so reruns skip the decode probe entirely.
+            if not ok_stamp.exists():
+                audible, _ = await asyncio.to_thread(self._check_audible, cached_raw_mp3)
+                if not audible:
+                    cached_raw_mp3.unlink(missing_ok=True)
+                    ok_stamp.unlink(missing_ok=True)
+                else:
+                    try:
+                        ok_stamp.write_text("ok", encoding="utf-8")
+                    except OSError:
+                        pass
+        elif cached_raw_mp3.exists():
+            cached_raw_mp3.unlink(missing_ok=True)
+            ok_stamp.unlink(missing_ok=True)
 
         if not cached_raw_mp3.exists():
             audio_bytes = await self.client.synthesize_bytes(text, lock)
             tmp_dl = self.cache_dir / f"{raw_cache_key}.{uuid.uuid4().hex[:6]}.raw.mp3"
             tmp_dl.parent.mkdir(parents=True, exist_ok=True)
             tmp_dl.write_bytes(audio_bytes)
-            audible, _ = self._check_audible(tmp_dl)
+            audible, _ = await asyncio.to_thread(self._check_audible, tmp_dl)
             if not audible:
                 tmp_dl.unlink(missing_ok=True)
                 raise RuntimeError("Downloaded Edge TTS MP3 failed audible content check.")
             # Preserve exact unmodified Edge-TTS MP3 bytes atomically into cache (never trimmed/re-encoded!)
             tmp_dl.replace(cached_raw_mp3)
+            try:
+                ok_stamp.write_text("ok", encoding="utf-8")
+            except OSError:
+                pass
 
-        final_dur = self._trim_and_fit_to_mp3(cached_raw_mp3, out_mp3, seg.duration, already_trimmed=False)
+        # Processed-clip cache (trim + atempo already applied) skips ffmpeg entirely on reruns
+        # when the slot duration and speed settings are unchanged.
+        proc_key = hashlib.sha256(
+            f"fit_v1|{raw_cache_key}|{float(seg.duration):.3f}|"
+            f"{float(self.base_speed):.3f}|{float(self.max_speed):.3f}".encode("utf-8")
+        ).hexdigest()
+        fitted_dir = self.cache_dir / "fitted"
+        fitted_mp3 = fitted_dir / f"{proc_key}.mp3"
+        fitted_dur_path = fitted_dir / f"{proc_key}.dur"
+        if fitted_mp3.exists() and fitted_mp3.stat().st_size > 100 and fitted_dur_path.exists():
+            try:
+                cached_dur = float(fitted_dur_path.read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                cached_dur = -1.0
+            if cached_dur > 0.0:
+                out_mp3.parent.mkdir(parents=True, exist_ok=True)
+                tmp_fit = out_mp3.with_name(f"{out_mp3.name}.{uuid.uuid4().hex[:6]}.tmp")
+                shutil.copyfile(fitted_mp3, tmp_fit)
+                tmp_fit.replace(out_mp3)
+                return out_mp3, cached_dur
+
+        # Trim + atempo + MP3 encode run off the asyncio event loop so concurrent WARP slots
+        # keep fetching while this clip is being post-processed.
+        final_dur = await asyncio.to_thread(
+            self._trim_and_fit_to_mp3, cached_raw_mp3, out_mp3, seg.duration, False
+        )
+        try:
+            fitted_dir.mkdir(parents=True, exist_ok=True)
+            tmp_cache = fitted_dir / f"{proc_key}.{uuid.uuid4().hex[:6]}.tmp.mp3"
+            shutil.copyfile(out_mp3, tmp_cache)
+            tmp_cache.replace(fitted_mp3)
+            fitted_dur_path.write_text(f"{float(final_dur):.4f}", encoding="utf-8")
+        except OSError:
+            pass
         return out_mp3, final_dur
 
     async def _synthesize_batch_with_fallback(
@@ -806,7 +861,9 @@ class EdgeTTSEngine:
                 seg_wav = out_path.with_suffix(".split.wav")
                 sf.write(str(seg_wav), clip_arr, sr, subtype="PCM_16")
                 try:
-                    dur = self._trim_and_fit_to_mp3(seg_wav, out_path, seg.duration, already_trimmed=True)
+                    dur = await asyncio.to_thread(
+                        self._trim_and_fit_to_mp3, seg_wav, out_path, seg.duration, True
+                    )
                     results.append((seg, out_path, dur, ""))
                 finally:
                     seg_wav.unlink(missing_ok=True)
@@ -862,6 +919,7 @@ class EdgeTTSEngine:
         progress_cb: Optional[Callable[[int, str], None]] = None,
         resume_completed: bool = True,
         on_checkpoint: Optional[Callable[[], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Path, float]:
         """Bind immutable StrictVoiceLocks to every segment and synthesize into isolated dub/run_<id>/.
 
@@ -929,6 +987,8 @@ class EdgeTTSEngine:
         batches = build_tts_batches(pending_segs, locks, max_batch_lines=5, max_batch_chars=350)
 
         for batch in batches:
+            if cancel_cb is not None and cancel_cb():
+                raise InterruptedError("Stopped by user")
             batch_res = await self._synthesize_batch_with_fallback(batch, run_dir)
             for seg, path, dur, err in batch_res:
                 done_segs += 1
@@ -985,6 +1045,7 @@ class EdgeTTSEngine:
         progress_cb: Optional[Callable[[int, str], None]] = None,
         resume_completed: bool = True,
         on_checkpoint: Optional[Callable[[], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Path, float]:
         return asyncio.run(
             self.synthesize_segments_async(
@@ -996,6 +1057,7 @@ class EdgeTTSEngine:
                 progress_cb=progress_cb,
                 resume_completed=resume_completed,
                 on_checkpoint=on_checkpoint,
+                cancel_cb=cancel_cb,
             )
         )
 

@@ -1235,6 +1235,7 @@ class EdgeWarpTTSEngine(EdgeTTSEngine):
         progress_cb: Optional[Callable[[int, str], None]] = None,
         resume_completed: bool = True,
         on_checkpoint: Optional[Callable[[], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Path, float]:
         """Synthesize segments in bounded parallel (one shared connector per run).
 
@@ -1316,11 +1317,17 @@ class EdgeWarpTTSEngine(EdgeTTSEngine):
 
             async def _synthesize_one(seg: DubSegment, lock: StrictVoiceLock) -> None:
                 nonlocal done_segs, succeeded
+                if cancel_cb is not None and cancel_cb():
+                    raise InterruptedError("Stopped by user")
                 async with semaphore:
+                    if cancel_cb is not None and cancel_cb():
+                        raise InterruptedError("Stopped by user")
                     out_path = run_dir / f"seg_{seg.index + 1:04d}_{lock.gender}.mp3"
                     try:
                         path, dur = await self._synthesize_single_locked(seg, lock, out_path)
                         err = ""
+                    except InterruptedError:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         path = None
                         dur = 0.0
@@ -1363,10 +1370,18 @@ class EdgeWarpTTSEngine(EdgeTTSEngine):
                         except Exception:
                             pass
 
+            cancelled = False
             try:
-                await asyncio.gather(
-                    *[_synthesize_one(seg, locks[seg.id]) for seg in pending_segs]
+                outcomes = await asyncio.gather(
+                    *[_synthesize_one(seg, locks[seg.id]) for seg in pending_segs],
+                    return_exceptions=True,
                 )
+                for outcome in outcomes:
+                    if isinstance(outcome, InterruptedError):
+                        cancelled = True
+                        break
+                    if isinstance(outcome, BaseException):
+                        raise outcome
             finally:
                 self._warp_dubbing_client.run_state = None
                 self._warp_dubbing_client.shared_connector = None
@@ -1380,6 +1395,8 @@ class EdgeWarpTTSEngine(EdgeTTSEngine):
                         await self.warp_client._ensure_warp_connected()
                     except Exception:
                         pass
+            if cancelled:
+                raise InterruptedError("Stopped by user")
 
         ok_gate, rate = verify_success_rate(total_segs, succeeded, MIN_SUCCESS_RATE)
         if not ok_gate:

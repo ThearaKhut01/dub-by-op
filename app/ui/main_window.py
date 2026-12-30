@@ -2854,6 +2854,7 @@ class MainWindow(FluentWindow):
         snap_prov = self.settings.active_translation_provider
         snap_tr_model, snap_tr_base_url = self._resolve_translation_params(snap_prov)
         snap_tts_label = get_tts_engine_spec(self._tts_engine_id).display_name
+        snap_tts_engine = self.tts_engine
         snap_ffmpeg = self.settings.ffmpeg_custom_path
         snap_duck_on = self.settings.ducking_enabled
         snap_duck_db = self.settings.ducking_threshold_db
@@ -2935,10 +2936,10 @@ class MainWindow(FluentWindow):
                             snap_sep_model,
                             self.model_manager.model_dir(snap_sep_model),
                             progress_cb=lambda p, m: _emit_step(0.15 + 0.15 * (p / 100.0), f"1/6 {m}"),
+                            cancel_cb=_check_cancel,
                         )
                         speech_wav = str(sep_res.vocals_wav)
                         bgm_wav = sep_res.bgm_wav
-                        GLOBAL_MEMORY_REGISTRY.unload_slot("separator")
 
                     if _check_cancel():
                         raise InterruptedError("Stopped by user")
@@ -2952,6 +2953,7 @@ class MainWindow(FluentWindow):
                             stt_dir,
                             snap_src_lang,
                             progress_cb=lambda p, m: _emit_step(0.32 + 0.16 * (p / 100.0), f"2/6 {m}"),
+                            cancel_cb=_check_cancel,
                         )
                     else:
                         segs = self.stt_sensevoice.transcribe(
@@ -2959,8 +2961,8 @@ class MainWindow(FluentWindow):
                             stt_dir,
                             snap_src_lang,
                             progress_cb=lambda p, m: _emit_step(0.32 + 0.16 * (p / 100.0), f"2/6 {m}"),
+                            cancel_cb=_check_cancel,
                         )
-                    GLOBAL_MEMORY_REGISTRY.unload_slot("stt")
 
                     if not segs:
                         raise RuntimeError("No speech segments detected in video.")
@@ -2985,8 +2987,9 @@ class MainWindow(FluentWindow):
                             model_dir=self.model_manager.model_dir(snap_gen_model),
                             male_voice=male_v,
                             female_voice=female_v,
+                            progress_cb=lambda p, m: _emit_step(0.50 + 0.08 * (p / 100.0), f"3/6 {m}"),
+                            cancel_cb=_check_cancel,
                         )
-                        GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
                     else:
                         for s in segs:
                             s.voice_id = female_v if s.gender == "female" else male_v
@@ -3003,21 +3006,22 @@ class MainWindow(FluentWindow):
                         custom_base_url=snap_tr_base_url,
                         offline_gguf_path=self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf",
                         progress_cb=lambda p, m: _emit_step(0.58 + 0.14 * (p / 100.0), f"4/6 {m}"),
+                        cancel_cb=_check_cancel,
                     )
-                    if snap_prov == "offline_qwen3":
-                        GLOBAL_MEMORY_REGISTRY.unload_slot("translation")
 
                     if _check_cancel():
                         raise InterruptedError("Stopped by user")
 
                     _emit_step(0.74, f"5/6 Generating {snap_tts_label} ({len(segs)} lines)...")
-                    self.tts_engine.synthesize_segments(
+                    snap_tts_engine.synthesize_segments(
                         segs,
                         ws / "dub",
                         male_v,
                         female_v,
                         target_lang,
                         progress_cb=lambda p, m: _emit_step(0.74 + 0.14 * (p / 100.0), f"5/6 {m}"),
+                        on_checkpoint=lambda: self.project_store.save_project(b_proj),
+                        cancel_cb=_check_cancel,
                     )
 
                     if _check_cancel():
@@ -3038,6 +3042,8 @@ class MainWindow(FluentWindow):
                         ducking_threshold_db=snap_duck_db,
                         ducking_ratio=snap_duck_ratio,
                         loudnorm_target_lufs=snap_lufs,
+                        progress_cb=lambda p, m: _emit_step(0.90 + 0.09 * (p / 100.0), f"6/6 {m}"),
+                        cancel_cb=_check_cancel,
                     )
                     job.status = "done"
                     job.message = f"Saved {Path(job.output_path).name}"
@@ -3053,9 +3059,10 @@ class MainWindow(FluentWindow):
                     err_cnt += 1
                     logger.warning("Batch job failed for %s: %s", job.video_path, exc, exc_info=True)
                     cb(int(((pos + 1) / float(total)) * 100), f"[Batch {pos + 1}/{total}] Error: {job.message[:80]}")
-                finally:
-                    GLOBAL_MEMORY_REGISTRY.unload_all()
 
+            # Keep separator / STT / gender / translation models warm across videos in the batch;
+            # release them once the whole queue finishes.
+            GLOBAL_MEMORY_REGISTRY.unload_all()
             return {"done": done_cnt, "errors": err_cnt, "total": total, "stopped": stopped}
 
         def _done(summary) -> None:

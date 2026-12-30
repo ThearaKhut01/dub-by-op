@@ -106,7 +106,10 @@ class FasterWhisperSTTEngine:
         model_dir: Optional[Path] = None,
         language: str = "auto",
         progress_cb: Optional[Callable[[int, str], None]] = None,
+        cancel_cb: Optional[Callable[[], bool]] = None,
     ) -> List[DubSegment]:
+        if cancel_cb is not None and cancel_cb():
+            raise InterruptedError("Stopped by user")
         if progress_cb:
             progress_cb(5, f"Loading Faster-Whisper ({model_id})...")
 
@@ -152,6 +155,8 @@ class FasterWhisperSTTEngine:
         total = max(1, len(raw_list))
 
         for i, seg in enumerate(raw_list):
+            if cancel_cb is not None and cancel_cb():
+                raise InterruptedError("Stopped by user")
             text = (getattr(seg, "text", "") or "").strip()
             start, end = snap_segment_to_words(seg.start, seg.end, getattr(seg, "words", None))
             if is_non_speech_hallucination(text, (), end - start):
