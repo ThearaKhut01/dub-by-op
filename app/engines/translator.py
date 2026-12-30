@@ -91,9 +91,36 @@ def _extract_json_array(raw: str, expected_len: int) -> List[str]:
     raise ValueError(f"Expected {expected_len} translated lines, got {len(lines)} from: {text[:160]}")
 
 
+def segment_gender_hint(seg: DubSegment) -> str:
+    """Speaker gender for translation prompts, or 'unknown' when detection did not run.
+
+    DubSegment defaults to gender='male' + gender_source='default', which means nobody
+    actually detected a speaker. Only trust a gender that was detected, forced, or set manually.
+    """
+    source = str(getattr(seg, "gender_source", "") or "default").strip().lower()
+    gender = str(getattr(seg, "gender", "") or "").strip().lower()
+    if source == "default" or gender not in ("male", "female"):
+        return "unknown"
+    return gender
+
+
+def _gender_instruction_generic(gender_hints: Optional[List[str]]) -> str:
+    """Prompt clause telling the LLM not to guess speaker gender (used by API/offline/web prompts)."""
+    if not gender_hints:
+        return ""
+    tags = ", ".join(f"{i + 1}:{hint}" for i, hint in enumerate(gender_hints))
+    return (
+        " Speaker gender tags come from voice detection and apply to each matching input line (never guess, swap, "
+        f"or ignore them): [{tags}]. Use the speaker's tagged gender for pronouns, grammatical gender, titles, and "
+        "address terms (e.g. male/female forms) in the translation. If a tag is 'unknown', do NOT invent a gender — "
+        "use neutral wording where the target language allows."
+    )
+
+
 def build_web_gemini_prompt(segments: List[DubSegment], target_lang: str = "km") -> str:
     """Build a clean copy-paste prompt for Web Gemini Chat (https://gemini.google.com)."""
     lines = [(s.source_text or "").strip() for s in segments]
+    gender_hints = [segment_gender_hint(s) for s in segments]
     if target_lang.lower().startswith("km"):
         lang_desc = "natural spoken Khmer (Cambodian script \u1780-\u17FF)"
         extra = (
@@ -107,10 +134,16 @@ def build_web_gemini_prompt(segments: List[DubSegment], target_lang: str = "km")
         lang_desc = f"natural spoken {target_lang}"
         extra = "- Keep each line concise and natural for video dubbing.\n"
 
-    numbered = "\n".join(f"[{i + 1}] {txt}" for i, txt in enumerate(lines))
+    numbered = "\n".join(
+        f"[{i + 1}] {txt}  [speaker: {gender_hints[i]}]" for i, txt in enumerate(lines)
+    )
     return (
         f"Translate the following {len(lines)} video subtitle lines into {lang_desc}.\n"
         f"{extra}"
+        "- Each input line ends with a [speaker: male|female|unknown] tag from voice detection. NEVER guess or change "
+        "the speaker's gender: use the tagged gender for pronouns, grammatical gender, titles, and address terms in the "
+        "translation. If the tag is 'unknown', do not invent a gender; use neutral wording where possible.\n"
+        "- Do NOT include the [speaker: ...] tags in your translated output.\n"
         f"- Keep the EXACT same count ({len(lines)} lines) in the exact same order.\n"
         f"- Reply ONLY with a valid JSON array of {len(lines)} translated strings (or numbered [1]..[{len(lines)}] lines) with no extra explanation.\n\n"
         f"{numbered}"
@@ -172,7 +205,9 @@ def apply_web_gemini_reply(
     translated = parse_web_gemini_reply(raw_text, len(segments))
     warnings = 0
     is_km = target_lang.lower().startswith("km")
+    echo_tag = re.compile(r"\s*\[speaker:\s*(?:male|female|unknown)\]\s*$", flags=re.IGNORECASE)
     for seg, out_txt in zip(segments, translated):
+        out_txt = echo_tag.sub("", out_txt).strip()
         seg.translated_text = out_txt
         seg.leak_warning = ""
         if is_km:
@@ -202,7 +237,13 @@ class TranslationEngine:
         self._llama = None
         self._llama_path = None
 
-    def _build_prompt(self, lines: List[str], target_lang: str, strict_retry: bool = False) -> str:
+    def _build_prompt(
+        self,
+        lines: List[str],
+        target_lang: str,
+        strict_retry: bool = False,
+        gender_hints: Optional[List[str]] = None,
+    ) -> str:
         lang_label = "natural spoken Khmer (Cambodian, Unicode script \u1780-\u17FF)" if target_lang == "km" else target_lang
         extra = ""
         if target_lang == "km":
@@ -215,9 +256,10 @@ class TranslationEngine:
             )
             if strict_retry:
                 extra += " PREVIOUS OUTPUT CONTAINED FORBIDDEN THAI/CJK CHARACTERS. REWRITE IN 100% PURE KHMER ONLY."
+        gender_note = _gender_instruction_generic(gender_hints)
         return (
             f"Translate each subtitle line into concise, natural dubbing speech in {lang_label}. "
-            f"Keep duration close to the original so it fits video dubbing timing.{extra}\n"
+            f"Keep duration close to the original so it fits video dubbing timing.{extra}{gender_note}\n"
             f"Return ONLY a JSON array of exactly {len(lines)} strings matching the input order.\n"
             f"Input JSON:\n{json.dumps(lines, ensure_ascii=False)}"
         )
@@ -265,8 +307,9 @@ class TranslationEngine:
         model: str = "gemini-3.8-flash",
         strict_retry: bool = False,
         explicit_keys: Optional[List[str]] = None,
+        gender_hints: Optional[List[str]] = None,
     ) -> List[str]:
-        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry, gender_hints=gender_hints)
 
         def _invoke(api_key: str) -> List[str]:
             url = (
@@ -314,8 +357,9 @@ class TranslationEngine:
         model: str,
         strict_retry: bool = False,
         explicit_keys: Optional[List[str]] = None,
+        gender_hints: Optional[List[str]] = None,
     ) -> List[str]:
-        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry, gender_hints=gender_hints)
         endpoint = base_url.rstrip("/") + "/chat/completions"
 
         def _invoke(api_key: str) -> List[str]:
@@ -347,10 +391,11 @@ class TranslationEngine:
         base_url: str = "http://127.0.0.1:8000",
         model: str = "gemini-2.5-flash",
         strict_retry: bool = False,
+        gender_hints: Optional[List[str]] = None,
     ) -> List[str]:
         """Send batch dubbing translation to the embedded Local Multi-Account Web HTTP/2 API Server
         (`POST /v1/chat/completions`) without requiring any paid API key."""
-        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry, gender_hints=gender_hints)
         endpoint = base_url.rstrip("/") + "/v1/chat/completions"
         payload = {
             "model": model or "gemini-2.5-flash",
@@ -543,6 +588,7 @@ class TranslationEngine:
         target_lang: str,
         gguf_path: Path,
         strict_retry: bool = False,
+        gender_hints: Optional[List[str]] = None,
     ) -> List[str]:
         try:
             from llama_cpp import Llama  # type: ignore
@@ -572,7 +618,7 @@ class TranslationEngine:
             self._llama_path = gguf_path
             GLOBAL_MEMORY_REGISTRY.register("translation", gguf_path.name, self.unload)
 
-        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry)
+        prompt = self._build_prompt(lines, target_lang, strict_retry=strict_retry, gender_hints=gender_hints)
         resp = self._llama.create_chat_completion(
             messages=[
                 {"role": "system", "content": "You are a precise dubbing translator. Return ONLY a JSON array."},
@@ -596,17 +642,21 @@ class TranslationEngine:
         offline_gguf_path: Optional[Path] = None,
         strict_retry: bool = False,
         explicit_keys: Optional[List[str]] = None,
+        gender_hints: Optional[List[str]] = None,
     ) -> List[str]:
+        hints = list(gender_hints) if gender_hints is not None else None
+        if hints is not None and len(hints) != len(lines):
+            hints = None
         prov = (provider or "gemini").strip().lower()
         if prov == "gemini":
-            return self._translate_gemini(lines, target_lang, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys)
+            return self._translate_gemini(lines, target_lang, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys, gender_hints=hints)
         if prov == "openai":
             return self._translate_openai_compat(
-                "openai", lines, target_lang, "https://api.openai.com/v1", model=model, strict_retry=strict_retry, explicit_keys=explicit_keys
+                "openai", lines, target_lang, "https://api.openai.com/v1", model=model, strict_retry=strict_retry, explicit_keys=explicit_keys, gender_hints=hints
             )
         if prov == "custom_openai":
             return self._translate_openai_compat(
-                "custom_openai", lines, target_lang, custom_base_url, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys
+                "custom_openai", lines, target_lang, custom_base_url, model=model, strict_retry=strict_retry, explicit_keys=explicit_keys, gender_hints=hints
             )
         if prov == "local_web_api":
             return self._translate_local_web_api(
@@ -615,13 +665,14 @@ class TranslationEngine:
                 base_url=custom_base_url or "http://127.0.0.1:8000",
                 model=model or "gemini-2.5-flash",
                 strict_retry=strict_retry,
+                gender_hints=hints,
             )
         if prov == "google_translate":
             return self._translate_google_free(lines, target_lang)
         if prov == "offline_qwen3":
             if offline_gguf_path is None:
                 raise FileNotFoundError("Offline Qwen3 GGUF model path not configured.")
-            return self._translate_offline_qwen(lines, target_lang, offline_gguf_path, strict_retry=strict_retry)
+            return self._translate_offline_qwen(lines, target_lang, offline_gguf_path, strict_retry=strict_retry, gender_hints=hints)
         raise ValueError(f"Unsupported translation provider: {provider}")
 
     def translate_segments(
@@ -649,6 +700,7 @@ class TranslationEngine:
 
         def _process_batch(batch: List[DubSegment]) -> List[Tuple[DubSegment, str, str]]:
             src_lines = [s.source_text for s in batch]
+            batch_gender_hints = [segment_gender_hint(s) for s in batch]
             translated = self.translate_batch(
                 src_lines,
                 provider=provider,
@@ -658,9 +710,10 @@ class TranslationEngine:
                 offline_gguf_path=offline_gguf_path,
                 strict_retry=False,
                 explicit_keys=explicit_keys,
+                gender_hints=batch_gender_hints,
             )
             rows: List[Tuple[DubSegment, str, str]] = []
-            for seg, out_text in zip(batch, translated):
+            for seg, out_text, seg_gender_hint in zip(batch, translated, batch_gender_hints):
                 leak = ""
                 if is_km:
                     clean, leaked = verify_khmer_script_clean(out_text)
@@ -679,6 +732,7 @@ class TranslationEngine:
                                     offline_gguf_path=offline_gguf_path,
                                     strict_retry=True,
                                     explicit_keys=explicit_keys,
+                                    gender_hints=[seg_gender_hint],
                                 )[0]
                                 out_text = retry_out
                                 clean2, leaked2 = verify_khmer_script_clean(retry_out)

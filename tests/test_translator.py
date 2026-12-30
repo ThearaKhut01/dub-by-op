@@ -174,6 +174,74 @@ def test_translate_segments_cancel_raises_before_network():
     assert calls == []
 
 
+def test_prompts_include_speaker_gender_tags_and_never_guess():
+    from app.engines.translator import build_web_gemini_prompt, segment_gender_hint
+
+    segs = [
+        DubSegment(id="g1", index=0, source_text="Hello everyone", gender="female", gender_source="model"),
+        DubSegment(id="g2", index=1, source_text="Welcome back", gender="male", gender_source="model"),
+        DubSegment(id="g3", index=2, source_text="Untagged default", gender="male", gender_source="default"),
+    ]
+    assert [segment_gender_hint(s) for s in segs] == ["female", "male", "unknown"]
+
+    web_prompt = build_web_gemini_prompt(segs, target_lang="km")
+    assert "[1] Hello everyone  [speaker: female]" in web_prompt
+    assert "[2] Welcome back  [speaker: male]" in web_prompt
+    assert "[3] Untagged default  [speaker: unknown]" in web_prompt
+    assert "NEVER guess" in web_prompt
+    assert "Do NOT include the [speaker: ...] tags" in web_prompt
+
+    engine = TranslationEngine(key_pool=None)  # type: ignore[arg-type]
+    api_prompt = engine._build_prompt(
+        ["Hello", "Hi", "Yo"],
+        "km",
+        gender_hints=["female", "male", "unknown"],
+    )
+    assert "[1:female, 2:male, 3:unknown]" in api_prompt
+    assert "never guess" in api_prompt
+    assert "do NOT invent a gender" in api_prompt
+    # Input JSON remains clean and parseable (no tags leaked into strings).
+    import json as _json
+    payload = api_prompt.split("Input JSON:\n", 1)[1]
+    assert _json.loads(payload) == ["Hello", "Hi", "Yo"]
+
+
+def test_translate_segments_passes_gender_hints_to_api_prompt():
+    store = CredentialKeyStore(service_name="DubByOP_Test_GenderPrompt")
+    store._keyring_available = False
+    pool = KeyPoolManager(store=store)
+    seen_prompts = []
+
+    def fake_post(url: str, payload: dict, headers: dict):
+        prompt = payload["contents"][0]["parts"][0]["text"]
+        seen_prompts.append(prompt)
+        lines = json.loads(prompt.split("Input JSON:\n", 1)[1])
+        return {"candidates": [{"content": {"parts": [{"text": json.dumps([f"បកប្រែ {ln}" for ln in lines], ensure_ascii=False)}]}}]}
+
+    engine = TranslationEngine(key_pool=pool, request_fn=fake_post)
+    segs = [
+        DubSegment(id="h1", index=0, source_text="She sings", gender="female", gender_source="model"),
+        DubSegment(id="h2", index=1, source_text="He runs", gender="male", gender_source="pitch"),
+        DubSegment(id="h3", index=2, source_text="Nobody detected", gender="male", gender_source="default"),
+    ]
+    out = engine.translate_segments(
+        segs, provider="gemini", target_lang="km", explicit_keys=["AIzaSy_GENDER_PROMPT_KEY"]
+    )
+    assert len(seen_prompts) == 1
+    assert "[1:female, 2:male, 3:unknown]" in seen_prompts[0]
+    assert out[0].translated_text == "បកប្រែ She sings"
+    assert out[2].translated_text == "បកប្រែ Nobody detected"
+
+
+def test_web_gemini_apply_strips_echoed_speaker_tags():
+    from app.engines.translator import apply_web_gemini_reply
+
+    segs = [DubSegment(id="e1", index=0, source_text="Hello", gender="female", gender_source="model")]
+    raw = '["សួស្តី  [speaker: female]"]'
+    apply_web_gemini_reply(segs, raw, target_lang="km")
+    assert segs[0].translated_text == "សួស្តី"
+
+
 def test_web_gemini_prompt_parse_and_apply():
     from app.engines.translator import (
         apply_web_gemini_reply,
