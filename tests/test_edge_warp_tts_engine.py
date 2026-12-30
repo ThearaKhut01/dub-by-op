@@ -12,6 +12,7 @@ import edge_tts
 import pytest
 
 from app.core.config import AppSettings
+from app.core.models import DubSegment
 from app.engines import edge_warp_tts_engine as warp
 from app.engines.edge_tts_engine import EdgeTTSEngine
 from app.engines.edge_warp_tts_engine import (
@@ -493,6 +494,120 @@ def test_warp_dubbing_engine_preflights_proxy_with_clear_message(monkeypatch, tm
         asyncio.run(engine.synthesize_segments_async([], tmp_path / "dub"))
     message = str(info.value)
     assert "Cloudflare One Client" in message and "Local proxy" in message
+
+
+def test_warp_dubbing_engine_parallel_segments_share_one_connector(monkeypatch, tmp_path):
+    monkeypatch.setattr(warp, "require_proxy_port", lambda *a, **k: None)
+    connector = _FakeConnector()
+    make_calls = []
+
+    def _make_connector(proxy, limit):
+        make_calls.append((proxy, limit))
+        return connector
+
+    monkeypatch.setattr(warp, "make_connector", _make_connector)
+    engine = EdgeWarpTTSEngine(
+        cache_dir=tmp_path / "cache",
+        config=EdgeWarpConfig(
+            proxy="socks5://127.0.0.1:40000",
+            concurrency=3,
+            use_cache=False,
+            cache_dir=tmp_path / "chunks",
+        ),
+    )
+    active = 0
+    max_active = 0
+    seen_connectors = []
+    seen_states = []
+
+    async def _fake_single_locked(seg, lock, out_path):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        seen_connectors.append(engine._warp_dubbing_client.shared_connector)
+        seen_states.append(engine._warp_dubbing_client.run_state)
+        try:
+            await asyncio.sleep(0.03)
+            out_path.write_bytes(b"ID3" + b"\x00" * 32)
+            return out_path, 1.0
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(engine, "_synthesize_single_locked", _fake_single_locked)
+    segs = [
+        DubSegment(
+            id=f"seg-{i}",
+            index=i,
+            gender="female" if i % 2 else "male",
+            translated_text=f"Sentence {i}",
+            language="km",
+        )
+        for i in range(6)
+    ]
+    progress = []
+    run_dir, rate = asyncio.run(
+        engine.synthesize_segments_async(
+            segs,
+            tmp_path / "dub",
+            progress_cb=lambda p, m: progress.append((p, m)),
+            resume_completed=False,
+        )
+    )
+    assert rate == 1.0
+    assert run_dir.is_dir()
+    assert all(s.tts_status == "ok" and s.gender in ("male", "female") for s in segs)
+    assert 1 < max_active <= 3
+    assert make_calls == [("socks5://127.0.0.1:40000", 3 * 2 + 4)]
+    assert connector.closed is True
+    # All parallel segment calls shared the single run connector and run state.
+    assert all(c is connector for c in seen_connectors)
+    assert all(s is seen_states[0] for s in seen_states)
+    assert len(progress) == 6
+    assert progress[-1][0] == 100
+    assert engine._warp_dubbing_client.shared_connector is None
+    assert engine._warp_dubbing_client.run_state is None
+
+
+def test_client_uses_external_shared_connector_without_closing_it(monkeypatch, tmp_path):
+    connector = _FakeConnector()
+    seen = []
+
+    def _init(_t, kwargs):
+        seen.append(kwargs)
+
+    async def _stream(t, _kwargs):
+        yield {"type": "audio", "data": _fake_mp3(t)}
+
+    _install_fake_communicate(monkeypatch, {"init": _init, "stream": _stream})
+    monkeypatch.setattr(warp, "require_proxy_port", lambda *a, **k: None)
+    monkeypatch.setattr(
+        warp,
+        "make_connector",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not create own connector")),
+    )
+    client = EdgeWarpClient(
+        EdgeWarpConfig(
+            direct=False,
+            chunk_chars=100,
+            use_cache=False,
+            concurrency=1,
+            cache_dir=tmp_path / "cache",
+        )
+    )
+    text = " ".join(f"Shared connector sentence {i} is here." for i in range(1, 6))
+    assert len(split_chunks(text, 100)) >= 2
+    run_state = warp._RunState(total=1)
+    audio = asyncio.run(
+        client.synthesize_bytes_async(
+            text, shared_connector=connector, run_state=run_state
+        )
+    )
+    assert audio == b"".join(_fake_mp3(c) for c in split_chunks(text, 100))
+    assert seen and all(kwargs["connector"] is connector for kwargs in seen)
+    assert connector.closed is False
+    assert client.last_result is not None and client.last_result.chunks == len(
+        split_chunks(text, 100)
+    )
 
 
 def test_check_warp_async_reports_trace_fields(monkeypatch):

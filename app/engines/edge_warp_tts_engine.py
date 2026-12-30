@@ -41,7 +41,12 @@ import edge_tts
 from aiohttp_socks import ProxyConnector
 
 from app.core.models import DubSegment, StrictVoiceLock, VoiceCatalog
-from app.engines.edge_tts_engine import EdgeTTSEngine
+from app.engines.edge_tts_engine import (
+    MIN_SUCCESS_RATE,
+    EdgeTTSEngine,
+    compute_tts_cache_key,
+    verify_success_rate,
+)
 
 logger = logging.getLogger("dub_by_op.edge_warp_tts")
 
@@ -957,6 +962,8 @@ class EdgeWarpClient:
         pitch: Optional[str] = None,
         volume: Optional[str] = None,
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        run_state: Optional["_RunState"] = None,
+        shared_connector: Optional[ProxyConnector] = None,
     ) -> SynthesisResult:
         started = time.perf_counter()
         rate, pitch, volume = self._prosody(rate, pitch, volume)
@@ -965,7 +972,7 @@ class EdgeWarpClient:
         if not chunks:
             raise ValueError("Input text is empty.")
         total = len(chunks)
-        state = _RunState(total=total)
+        state = run_state if run_state is not None else _RunState(total=total)
         cache_paths = [
             chunk_cache_path(
                 self.config.cache_dir,
@@ -995,12 +1002,14 @@ class EdgeWarpClient:
             # Preflight only when network is actually needed; an all-cached rerun
             # must succeed instantly even if WARP is temporarily closed.
             self.preflight()
-            connector: Optional[ProxyConnector] = None
-            if not self.config.direct:
+            connector: Optional[ProxyConnector] = shared_connector
+            owns_connector = False
+            if not self.config.direct and connector is None:
                 # One shared connector for every chunk; limit = concurrency * 2 + 4.
                 connector = make_connector(
                     self.config.proxy, limit=self.config.concurrency * 2 + 4
                 )
+                owns_connector = True
             semaphore = asyncio.Semaphore(self.config.concurrency)
             outcomes: List[Any] = []
             try:
@@ -1025,16 +1034,18 @@ class EdgeWarpClient:
                 ]
                 outcomes = await asyncio.gather(*tasks, return_exceptions=True)
             finally:
-                if connector is not None:
+                if owns_connector and connector is not None:
                     try:
                         await connector.close()
                     except Exception:
                         pass
                 if state.reconnects > 0 and not state.warp_verified_on:
-                    try:
-                        state.warp_verified_on = await self._ensure_warp_connected()
-                    except Exception:
-                        pass
+                    async with state.reconnect_lock:
+                        if not state.warp_verified_on:
+                            try:
+                                state.warp_verified_on = await self._ensure_warp_connected()
+                            except Exception:
+                                pass
 
             failures: List[Tuple[int, BaseException]] = []
             for (idx, _chunk, _cache_path), outcome in zip(pending, outcomes):
@@ -1071,9 +1082,18 @@ class EdgeWarpClient:
         pitch: Optional[str] = None,
         volume: Optional[str] = None,
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        run_state: Optional["_RunState"] = None,
+        shared_connector: Optional[ProxyConnector] = None,
     ) -> bytes:
         result = await self._synthesize_core(
-            text, voice=voice, rate=rate, pitch=pitch, volume=volume, progress_cb=progress_cb
+            text,
+            voice=voice,
+            rate=rate,
+            pitch=pitch,
+            volume=volume,
+            progress_cb=progress_cb,
+            run_state=run_state,
+            shared_connector=shared_connector,
         )
         return result.audio
 
@@ -1140,6 +1160,9 @@ class _WarpDubbingClient:
     def __init__(self, client: EdgeWarpClient, enforce_khmer_prosody: bool = True) -> None:
         self._client = client
         self._enforce_khmer_prosody = bool(enforce_khmer_prosody)
+        # Run-wide state + connector are attached by EdgeWarpTTSEngine.synthesize_segments_async.
+        self.run_state: Optional["_RunState"] = None
+        self.shared_connector: Optional[ProxyConnector] = None
 
     async def synthesize_bytes(
         self,
@@ -1155,7 +1178,13 @@ class _WarpDubbingClient:
             # prosody can yield empty audio from Microsoft's endpoint for Khmer.
             rate, pitch, volume = "+0%", "+0Hz", "+0%"
         return await self._client.synthesize_bytes_async(
-            text, voice=lock.voice_id, rate=rate, pitch=pitch, volume=volume
+            text,
+            voice=lock.voice_id,
+            rate=rate,
+            pitch=pitch,
+            volume=volume,
+            run_state=self.run_state,
+            shared_connector=self.shared_connector,
         )
 
 
@@ -1178,12 +1207,15 @@ class EdgeWarpTTSEngine(EdgeTTSEngine):
     ) -> None:
         self.warp_config = config or EdgeWarpConfig()
         self.warp_client = EdgeWarpClient(self.warp_config, log_fn=log_fn)
+        self._warp_dubbing_client = _WarpDubbingClient(
+            self.warp_client, enforce_khmer_prosody
+        )
         super().__init__(
             cache_dir=cache_dir,
             base_speed=base_speed,
             max_speed=max_speed,
             custom_ffmpeg=custom_ffmpeg,
-            client=_WarpDubbingClient(self.warp_client, enforce_khmer_prosody),
+            client=self._warp_dubbing_client,
             project_store=project_store,
         )
 
@@ -1204,17 +1236,159 @@ class EdgeWarpTTSEngine(EdgeTTSEngine):
         resume_completed: bool = True,
         on_checkpoint: Optional[Callable[[], None]] = None,
     ) -> Tuple[Path, float]:
+        """Synthesize segments in bounded parallel (one shared connector per run).
+
+        The inherited batch path joins 3-5 lines and often falls back 1-by-1 for Khmer
+        when silence splitting cannot recover the exact clip count. WARP already provides
+        chunking/retries per request, so this run synthesizes pending segments directly,
+        `warp_config.concurrency` at a time, while keeping StrictVoiceLock, resume,
+        SQLite checkpoints, progress, and the same success gate.
+        """
         self._preflight_if_needed()
-        return await super().synthesize_segments_async(
-            segments=segments,
-            project_dub_root=project_dub_root,
-            male_voice=male_voice,
-            female_voice=female_voice,
-            target_language=target_language,
-            progress_cb=progress_cb,
-            resume_completed=resume_completed,
-            on_checkpoint=on_checkpoint,
-        )
+        run_id = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6]
+        run_dir = Path(project_dub_root) / f"run_{run_id}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        locks: Dict[str, StrictVoiceLock] = {}
+        non_empty_segs: List[DubSegment] = []
+        already_done: List[DubSegment] = []
+        pending_segs: List[DubSegment] = []
+
+        for idx, seg in enumerate(segments):
+            seg.index = idx
+            lock = StrictVoiceLock.bind(
+                seg,
+                male_voice=male_voice,
+                female_voice=female_voice,
+                language=target_language,
+            )
+            locks[seg.id] = lock
+            text = (seg.translated_text or seg.source_text or "").strip()
+            if not text:
+                seg.voice_id = lock.voice_id
+                continue
+            non_empty_segs.append(seg)
+            expected_hash = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
+            if resume_completed and self.is_segment_tts_ready(seg, lock):
+                seg.voice_id = lock.voice_id
+                seg.tts_hash = expected_hash
+                already_done.append(seg)
+            elif resume_completed and self.project_store is not None:
+                hit = self.project_store.lookup_tts_clip(expected_hash)
+                if hit is not None and hit.get("voice_id") == lock.voice_id:
+                    seg.voice_id = lock.voice_id
+                    seg.audio_path = str(hit["audio_path"])
+                    seg.audio_duration = float(hit["duration"])
+                    seg.tts_status = "ok"
+                    seg.tts_hash = expected_hash
+                    seg.error_message = ""
+                    already_done.append(seg)
+                else:
+                    seg.voice_id = lock.voice_id
+                    pending_segs.append(seg)
+            else:
+                seg.voice_id = lock.voice_id
+                pending_segs.append(seg)
+
+        total_segs = len(non_empty_segs)
+        done_segs = len(already_done)
+        succeeded = len(already_done)
+
+        if already_done and progress_cb:
+            pct = int(done_segs / max(1, total_segs) * 100)
+            progress_cb(
+                pct,
+                f"Resuming TTS: kept {len(already_done)}/{total_segs} completed clip(s) from SQLite/cache, synthesizing {len(pending_segs)} remaining...",
+            )
+
+        if pending_segs:
+            concurrency = max(1, int(self.warp_config.concurrency))
+            semaphore = asyncio.Semaphore(concurrency)
+            progress_lock = asyncio.Lock()
+            run_state = _RunState(total=len(pending_segs))
+            shared_connector: Optional[ProxyConnector] = None
+            if not self.warp_config.direct:
+                shared_connector = make_connector(
+                    self.warp_config.proxy, limit=concurrency * 2 + 4
+                )
+            self._warp_dubbing_client.run_state = run_state
+            self._warp_dubbing_client.shared_connector = shared_connector
+
+            async def _synthesize_one(seg: DubSegment, lock: StrictVoiceLock) -> None:
+                nonlocal done_segs, succeeded
+                async with semaphore:
+                    out_path = run_dir / f"seg_{seg.index + 1:04d}_{lock.gender}.mp3"
+                    try:
+                        path, dur = await self._synthesize_single_locked(seg, lock, out_path)
+                        err = ""
+                    except Exception as exc:  # noqa: BLE001
+                        path = None
+                        dur = 0.0
+                        err = str(exc)
+                text = (seg.translated_text or seg.source_text or "").strip()
+                async with progress_lock:
+                    done_segs += 1
+                    if path is not None and not err:
+                        t_hash = compute_tts_cache_key(lock.voice_id, text, speed=1.0)
+                        seg.audio_path = str(path)
+                        seg.audio_duration = dur
+                        seg.tts_status = "ok"
+                        seg.tts_hash = t_hash
+                        seg.error_message = ""
+                        succeeded += 1
+                        if self.project_store is not None:
+                            try:
+                                self.project_store.save_tts_clip(
+                                    tts_hash=t_hash,
+                                    voice_id=lock.voice_id,
+                                    gender=lock.gender,
+                                    text=text,
+                                    audio_path=str(path),
+                                    duration=dur,
+                                )
+                            except Exception as db_exc:  # noqa: BLE001
+                                logger.debug("SQLite tts_clips checkpoint skipped: %s", db_exc)
+                    else:
+                        seg.tts_status = "error"
+                        seg.error_message = err
+                    if progress_cb:
+                        pct = int(done_segs / max(1, total_segs) * 100)
+                        progress_cb(
+                            pct,
+                            f"TTS {done_segs}/{total_segs} ({seg.gender} / {seg.voice_id})",
+                        )
+                    if on_checkpoint is not None:
+                        try:
+                            on_checkpoint()
+                        except Exception:
+                            pass
+
+            try:
+                await asyncio.gather(
+                    *[_synthesize_one(seg, locks[seg.id]) for seg in pending_segs]
+                )
+            finally:
+                self._warp_dubbing_client.run_state = None
+                self._warp_dubbing_client.shared_connector = None
+                if shared_connector is not None:
+                    try:
+                        await shared_connector.close()
+                    except Exception:
+                        pass
+                if run_state.reconnects > 0 and not run_state.warp_verified_on:
+                    try:
+                        await self.warp_client._ensure_warp_connected()
+                    except Exception:
+                        pass
+
+        ok_gate, rate = verify_success_rate(total_segs, succeeded, MIN_SUCCESS_RATE)
+        if not ok_gate:
+            remaining = max(0, total_segs - succeeded)
+            raise RuntimeError(
+                f"Edge TTS paused at {succeeded}/{total_segs} ({rate * 100:.1f}%). "
+                f"All {succeeded} completed clip(s) were saved to SQLite — click '4. Generate Edge TTS' again to finish the remaining {remaining} line(s)."
+            )
+        return run_dir, rate
 
     def synthesize_single_segment(
         self,
