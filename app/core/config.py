@@ -253,6 +253,21 @@ class AppSettings:
     ffmpeg_custom_path: str = ""
     tts_base_speed: float = 1.08
     tts_max_speed: float = 1.60
+    # TTS engine selection: "edge" (existing direct engine) | "edge_warp" (Cloudflare WARP proxy)
+    active_tts_engine: str = "edge"
+    # Edge TTS (WARP) options; blank proxy/cache/cli values fall back to env/defaults.
+    tts_warp_proxy: str = ""
+    tts_warp_direct: bool = False
+    tts_warp_concurrency: int = 4
+    tts_warp_chunk_chars: int = 1200
+    tts_warp_cache_dir: str = ""
+    tts_warp_use_cache: bool = True
+    tts_warp_reconnect: bool = True
+    tts_warp_max_reconnects: int = 2
+    tts_warp_warp_cli: str = ""
+    tts_warp_rate: str = "+0%"
+    tts_warp_pitch: str = "+0Hz"
+    tts_warp_volume: str = "+0%"
     ducking_enabled: bool = True
     ducking_threshold_db: float = -24.0
     ducking_ratio: float = 6.0

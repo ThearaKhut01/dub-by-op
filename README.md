@@ -19,7 +19,8 @@
   - **Google Gemini API / OpenAI / Custom OpenAI-Compatible** — multi-key pool stored in Windows Credential Manager (`keyring`) with automatic failover.
   - **Web Gemini Chat Assist / Google Translate (Free) / Offline Qwen3 4B GGUF**.
   - Built-in **Khmer mixed-script leak verifier** (auto-retries if Thai or CJK characters leak into Khmer output).
-- **Edge TTS Dubbing Engine:** Direct WebSocket client + `edge-tts` fallback, `StrictVoiceLock` voice binding, Khmer prosody safety (`+0% / +0Hz / +0%`), silence splitting, FFmpeg `atempo` speed fitting, SHA-256 clip caching, and SQLite3 resume checkpoints.
+- **Edge TTS Dubbing Engine (default, unchanged):** Direct WebSocket client + `edge-tts` fallback, `StrictVoiceLock` voice binding, Khmer prosody safety (`+0% / +0Hz / +0%`), silence splitting, FFmpeg `atempo` speed fitting, SHA-256 clip caching, and SQLite3 resume checkpoints.
+- **Edge TTS (WARP) Dubbing Engine (new, selectable):** Separate `edge_warp` engine that sends Edge TTS through **Cloudflare One Client (WARP)** in **Local proxy** mode (`socks5://127.0.0.1:40000`). Adds sentence-aware 1200-char chunking, bounded concurrency (default 4, max 8), retries with jitter/`Retry-After`, serialized `warp-cli` reconnect recovery, `.tts_cache/<sha256>.mp3` chunk cache, voice listing through the proxy, and a direct-mode fallback. The original Edge TTS engine remains the default and untouched.
 - **Single-Pass FFmpeg Exporter:** Burns calibrated ASS subtitles, mixes ducked BGM + loudnorm dubbed vocals, and supports NVENC / QSV / AMF / libx264.
 
 ### 2. Local API Server & Multi-Account Web HTTP/2 Client (`local_api_server/`)
@@ -66,7 +67,9 @@ dub-by-op/
 │   │   ├── models.py                # ProjectState, DubSegment, StrictVoiceLock, VoiceCatalog
 │   │   └── project_store.py         # SQLite3 persistence for projects and resumable TTS clips
 │   ├── engines/
-│   │   ├── edge_tts_engine.py       # Direct WebSocket Edge TTS + fallback + atempo fitting
+│   │   ├── edge_tts_engine.py       # Direct WebSocket Edge TTS + fallback + atempo fitting (unchanged default)
+│   │   ├── edge_warp_tts_engine.py  # Edge TTS (WARP): SOCKS5 proxy, chunking, retries, reconnect, cache, CLI
+│   │   ├── tts_registry.py          # TTS engine registry/factory: "edge" (default) + "edge_warp"
 │   │   ├── exporter.py              # Single-pass FFmpeg subtitle burn-in & audio muxer
 │   │   ├── gender.py                # Voice gender classifier + pitch fallback
 │   │   ├── separator.py             # ONNX vocal/BGM separator
@@ -93,8 +96,9 @@ dub-by-op/
 │   ├── schemas.py                   # Strict Pydantic v2 schemas (HTTP 400 on invalid input)
 │   └── server.py                    # FastAPI app & Uvicorn runner
 ├── scripts/
-│   └── build_installer.ps1          # PyInstaller --onedir + Inno Setup Windows builder
-├── tests/                           # Pytest test suite (26 tests)
+│   ├── build_installer.ps1          # PyInstaller --onedir + Inno Setup Windows builder
+│   └── edge_warp_tts.py             # Launcher for the Edge TTS (WARP) CLI
+├── tests/                           # Pytest test suite
 └── requirements.txt                 # Python 3.12 dependencies
 ```
 
@@ -121,6 +125,78 @@ python -m venv .venv
 1. The embedded Local API Server starts automatically on `http://127.0.0.1:8000` (storing encrypted slots in `%LOCALAPPDATA%\Dub by OP\web_slots`).
 2. Click **Providers → Web Accounts (15)**, select **Auto / Google Chrome / Opera**, click **Login** on any slot (`gemini_acc_0`..`gemini_acc_14`), and click **Set as Active Provider**.
 3. Import a video and run **Auto Dub** or step-by-step (**1. Separate** → **2. Transcribe** → **3. Translate** → **4. Generate Edge TTS** → **5. Export MP4**).
+
+### Selecting the TTS Engine (UI)
+
+In the left workflow sidebar, choose **TTS**:
+
+- **Edge TTS** — existing direct engine (default, unchanged).
+- **Edge TTS (WARP)** — new engine that goes through Cloudflare One Client.
+
+Step 4 and **Auto Dub** use the selected engine; the button relabels to **4. Generate Edge TTS (WARP)** and the Engine Readiness card shows whether the local WARP proxy port is reachable. The choice is saved as `active_tts_engine` (`"edge"` or `"edge_warp"`) in `%LOCALAPPDATA%\Dub by OP\settings.json`. Voices (male/female), rate/pitch/volume, and all other engine settings come from the same settings/`VoiceCatalog` flow as the existing engine.
+
+Before selecting **Edge TTS (WARP)**:
+
+1. Open **Cloudflare One Client** (the WARP app) → **Connected**.
+2. Set **Mode = Local proxy** (SOCKS5 at `127.0.0.1:40000`).
+3. Keep the app running while synthesizing. If the port is closed, the engine returns a clear error telling you to open Cloudflare One Client → Connected → Mode = Local proxy.
+
+### Edge TTS (WARP) — Standalone CLI & Configuration
+
+Works from the project root with the existing Python environment:
+
+```powershell
+# 1. Self-test: TCP-check proxy, GET https://www.cloudflare.com/cdn-cgi/trace, verify warp=on
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine --check
+
+# 2. Khmer male / female voices (km-KH-PisethNeural = male, km-KH-SreymomNeural = female)
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine "សួស្តី នេះជាការសាកល្បងសំឡេងខ្មែរ។" -v km-KH-PisethNeural -o khmer_male.mp3
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine "សួស្តី នេះជាការសាកល្បងសំឡេងខ្មែរ។" -v km-KH-SreymomNeural -o khmer_female.mp3
+
+# 3. Long UTF-8 text file, sentence-aware chunks, concurrency 4
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine --file book.txt -v km-KH-PisethNeural --concurrency 4 -o book.mp3
+
+# 4. List voices through the proxy, optionally filtered (e.g. km-KH, Khmer, en-US)
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine --list-voices km-KH
+
+# 5. Re-run with cache disabled, or use direct mode (no proxy / no WARP reconnect)
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine "Hello" -v en-US-AriaNeural -o hello_nocache.mp3 --no-cache
+.\.venv\Scripts\python.exe -m app.engines.edge_warp_tts_engine "Hello" -v en-US-AriaNeural -o hello_direct.mp3 --no-proxy
+```
+
+`scripts\edge_warp_tts.py` is a launcher for the same CLI:
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\edge_warp_tts.py --check
+```
+
+Key CLI options: `--voice/-v`, `--rate`, `--pitch`, `--volume`, `--proxy` (default `WARP_PROXY` env or `socks5://127.0.0.1:40000`), `--no-proxy`, `--concurrency` (default 4, bounded 1–8), `--chunk-chars` (default 1200), `--retries` (default 5), `--cache-dir` (default `.tts_cache`), `--no-cache`, `--no-reconnect`, `--max-reconnects` (default 2), `--warp-cli`, `--file`, `--out`, `--list-voices [FILTER]`, `--check` / `--self-test`.
+
+Config keys in `settings.json` (same file as the rest of the app):
+
+| Key | Default | Purpose |
+|---|---|---|
+| `active_tts_engine` | `"edge"` | `"edge"` (existing) or `"edge_warp"` |
+| `tts_warp_proxy` | `""` | Blank = `WARP_PROXY` env or `socks5://127.0.0.1:40000`; non-blank overrides env |
+| `tts_warp_direct` | `false` | `true` = direct mode (no proxy, no reconnect) |
+| `tts_warp_concurrency` | `4` | Parallel chunks, clamped 1–8 |
+| `tts_warp_chunk_chars` | `1200` | Sentence-aware chunk size, 100–1200 |
+| `tts_warp_cache_dir` | `""` | Blank = `.tts_cache` in the working directory |
+| `tts_warp_use_cache` | `true` | Per-chunk disk cache |
+| `tts_warp_reconnect` | `true` | Automatic `warp-cli disconnect` → wait 2s → `connect` → trace poll (max ~20s) on 403 / 1006 / no-audio blocks |
+| `tts_warp_max_reconnects` | `2` | Reconnect cap per run (45s cooldown, serialized with a lock) |
+| `tts_warp_warp_cli` | `""` | Blank = auto-detect `warp-cli` (PATH + default Cloudflare install path) |
+| `tts_warp_rate` / `tts_warp_pitch` / `tts_warp_volume` | `"+0%"` / `"+0Hz"` / `"+0%"` | Prosody passed to Edge TTS (Khmer dubbing keeps the existing `+0/+0Hz/+0` safety) |
+
+Cache and retry behavior:
+
+- Chunk cache path: `.tts_cache/<sha256(voice|rate|pitch|volume|text)>.mp3` (configurable via `--cache-dir` / `tts_warp_cache_dir`). Writes are atomic (temp file + replace). Reruns reuse cached chunks without creating a proxy connector or making network requests.
+- Retry/backoff: 5 attempts per chunk, exponential base 1.5s capped at 30s, jitter 0.7–1.3; 429 honors `Retry-After`. Retries 403, 429, `ConnectionClosedBeforeAudio` / 1006, `NoAudioReceived`, timeouts, and network errors.
+- Reconnect recovery: after retries are exhausted on a block-like error in proxy mode, reconnects WARP through `warp-cli` (serialized, ~45s cooldown, max 2 per run), confirms `warp=on` via the trace URL, retries the chunk once, and leaves WARP connected. If `warp-cli` is missing, the error tells you to reconnect Cloudflare One Client manually.
+- Concurrency: one shared `aiohttp_socks.ProxyConnector.from_url(proxy, rdns=True, limit=concurrency*2+4)` per run is passed as `connector=` to `edge_tts.Communicate(..., connect_timeout=15, receive_timeout=90, max_retries=0)`. `proxy=` is never passed together with `connector=`. Direct mode passes neither.
+- Windows console output uses UTF-8; `--file` reads UTF-8 (BOM-safe) text.
+
+> **Note:** Edge TTS uses Microsoft's unofficial consumer Edge "Read Aloud" endpoint through Cloudflare egress: no SLA, ToS risk, endpoint/token can change. Default concurrency stays at 4; do not run the 100-request Khmer stress test unless you intend to.
 
 ### Option B: Run Standalone Local API Server CLI
 ```powershell
@@ -193,3 +269,4 @@ OpenAI-compatible chat endpoint supporting both JSON (`stream: false`) and Serve
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1 -Version 1.0.0 -FullPyTorch
 ```
+The build script installs/verifies the **Edge TTS (WARP)** dependencies (`edge-tts>=7.4.3`, `aiohttp-socks>=0.8.0`) and bundles `aiohttp_socks`, `python_socks`, `edge_tts`, `app.engines.edge_warp_tts_engine`, and `app.engines.tts_registry` into the frozen app. Cloudflare One Client / WARP is not bundled — install it separately and keep **Connected + Mode = Local proxy** (or use direct mode / existing Edge TTS).

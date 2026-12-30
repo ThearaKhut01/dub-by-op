@@ -19,6 +19,7 @@ ENV/
 .ruff_cache/
 .coverage
 htmlcov/
+.tts_cache/
 
 # PyInstaller / Windows builds
 build/

@@ -23,6 +23,16 @@ if (-not (Test-Path $PythonExe)) {
 # Ensure PyInstaller is available
 & $PythonExe -m pip install --quiet pyinstaller
 
+# Ensure Edge TTS (WARP) engine dependencies are present: SOCKS5 proxy connector + edge-tts 7.4.3+
+& $PythonExe -m pip install --quiet --disable-pip-version-check "edge-tts>=7.4.3" "aiohttp-socks>=0.8.0"
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install Edge TTS (WARP) dependencies (edge-tts>=7.4.3, aiohttp-socks>=0.8.0)."
+}
+& $PythonExe -c "import aiohttp_socks, importlib.metadata as m; print('Edge TTS (WARP) deps OK: edge-tts', m.version('edge-tts'), '| aiohttp-socks', m.version('aiohttp-socks'))"
+if ($LASTEXITCODE -ne 0) {
+    throw "Edge TTS (WARP) dependencies failed to import. Check pip output above."
+}
+
 # Locate FFmpeg + FFprobe essentials to bundle alongside the app
 $FfmpegBin = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source
 $FfprobeBin = (Get-Command ffprobe.exe -ErrorAction SilentlyContinue).Source
@@ -92,6 +102,13 @@ $PyInstallerArgs = @(
     "--collect-submodules", "cryptography",
     "--hidden-import", "keyring.backends.Windows",
     "--hidden-import", "edge_tts",
+    "--collect-submodules", "edge_tts",
+    "--hidden-import", "aiohttp_socks",
+    "--hidden-import", "python_socks",
+    "--collect-submodules", "aiohttp_socks",
+    "--collect-submodules", "python_socks",
+    "--hidden-import", "app.engines.edge_warp_tts_engine",
+    "--hidden-import", "app.engines.tts_registry",
     "--hidden-import", "safetensors",
     "--hidden-import", "safetensors.numpy",
     "--hidden-import", "pydantic",

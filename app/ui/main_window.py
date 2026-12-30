@@ -90,12 +90,19 @@ from app.core.models import (
 )
 from app.core.project_store import ProjectStore
 from app.engines.edge_tts_engine import EdgeTTSEngine
+from app.engines.edge_warp_tts_engine import proxy_port_open
 from app.engines.exporter import VideoExporter
 from app.engines.gender import GenderClassifierEngine
 from app.engines.separator import VocalSeparator
 from app.engines.stt_sensevoice import SenseVoiceSTTEngine
 from app.engines.stt_whisper import FasterWhisperSTTEngine
 from app.engines.translator import TranslationEngine
+from app.engines.tts_registry import (
+    create_tts_engine,
+    get_tts_engine_spec,
+    list_tts_engines,
+    normalize_tts_engine_id,
+)
 from app.ui.dubbing_table import DubbingTableWidget
 from app.ui.model_manager_dialog import (
     ModelDownloadCoordinator,
@@ -296,13 +303,8 @@ class MainWindow(FluentWindow):
         self.stt_whisper = FasterWhisperSTTEngine(prefer_gpu=prefer_gpu)
         self.gender_engine = GenderClassifierEngine(prefer_gpu=prefer_gpu)
         self.translator = TranslationEngine(key_pool=key_pool, prefer_gpu=prefer_gpu)
-        self.tts_engine = EdgeTTSEngine(
-            cache_dir=paths.cache_tts,
-            base_speed=settings.tts_base_speed,
-            max_speed=settings.tts_max_speed,
-            custom_ffmpeg=settings.ffmpeg_custom_path,
-            project_store=project_store,
-        )
+        self._tts_engine_id = normalize_tts_engine_id(settings.active_tts_engine)
+        self.tts_engine: EdgeTTSEngine = self._build_tts_engine(self._tts_engine_id)
         self.exporter = VideoExporter(
             preferred_encoder=settings.preferred_encoder,
             custom_ffmpeg=settings.ffmpeg_custom_path,
@@ -730,12 +732,26 @@ class MainWindow(FluentWindow):
         self.cmb_voice_mode = ComboBox(card)
         self.cmb_voice_mode.currentIndexChanged.connect(self._on_voice_mode_changed)
 
+        self.cmb_tts_engine = ComboBox(card)
+        for spec in list_tts_engines():
+            self.cmb_tts_engine.addItem(spec.display_name, userData=spec.id)
+        tts_idx = self.cmb_tts_engine.findData(self._tts_engine_id)
+        if tts_idx >= 0:
+            self.cmb_tts_engine.setCurrentIndex(tts_idx)
+        self.cmb_tts_engine.setToolTip(
+            "TTS engine for Step 4 and Auto Dub. Edge TTS (WARP) needs Cloudflare One Client "
+            "Connected with Mode = Local proxy."
+        )
+        self.cmb_tts_engine.currentIndexChanged.connect(self._on_tts_engine_changed)
+
         grid.addWidget(CaptionLabel("Source:", card), 0, 0)
         grid.addWidget(self.cmb_src_lang, 0, 1)
         grid.addWidget(CaptionLabel("Target:", card), 1, 0)
         grid.addWidget(self.cmb_tgt_lang, 1, 1)
         grid.addWidget(CaptionLabel("Voice:", card), 2, 0)
         grid.addWidget(self.cmb_voice_mode, 2, 1)
+        grid.addWidget(CaptionLabel("TTS:", card), 3, 0)
+        grid.addWidget(self.cmb_tts_engine, 3, 1)
         lay.addLayout(grid)
 
         # Fluent SwitchButtons for boolean pipeline settings
@@ -789,6 +805,7 @@ class MainWindow(FluentWindow):
             self.btn_step_exp,
         ):
             lay.addWidget(btn)
+        self._apply_tts_engine_selection()
 
         # Live Engine Readiness Card
         readiness_card = CardWidget(card)
@@ -800,10 +817,12 @@ class MainWindow(FluentWindow):
         self.lbl_ready_stt = CaptionLabel("", readiness_card)
         self.lbl_ready_gen = CaptionLabel("", readiness_card)
         self.lbl_ready_tr = CaptionLabel("", readiness_card)
+        self.lbl_ready_tts = CaptionLabel("", readiness_card)
         r_lay.addWidget(self.lbl_ready_sep)
         r_lay.addWidget(self.lbl_ready_stt)
         r_lay.addWidget(self.lbl_ready_gen)
         r_lay.addWidget(self.lbl_ready_tr)
+        r_lay.addWidget(self.lbl_ready_tts)
         lay.addWidget(readiness_card)
 
         lay.addStretch(1)
@@ -1210,6 +1229,63 @@ class MainWindow(FluentWindow):
         btn_clr.clicked.connect(self.txt_log.clear)
         lay.addWidget(self.txt_log, 1)
         return w
+
+    # ------------------------------------------------------------------ TTS Engine Selection
+    def _build_tts_engine(self, engine_id: str) -> EdgeTTSEngine:
+        return create_tts_engine(
+            engine_id,
+            cache_dir=self.paths.cache_tts,
+            settings=self.settings,
+            project_store=self.project_store,
+        )
+
+    def _apply_tts_engine_selection(self) -> None:
+        spec = get_tts_engine_spec(self._tts_engine_id)
+        if hasattr(self, "btn_step_tts"):
+            self.btn_step_tts.setText(f"4. Generate {spec.display_name}")
+            self.btn_step_tts.setToolTip(
+                f"Generate dubbing audio with {spec.display_name} — {spec.description}"
+            )
+        if hasattr(self, "btn_auto_dub"):
+            self.btn_auto_dub.setToolTip(
+                "Automatically run Vocal Separation, Transcribe, Translate, and "
+                f"{spec.display_name} — then review before Export"
+            )
+
+    def _on_tts_engine_changed(self) -> None:
+        engine_id = normalize_tts_engine_id(str(self.cmb_tts_engine.currentData() or ""))
+        if engine_id == self._tts_engine_id:
+            return
+        previous_id = self._tts_engine_id
+        try:
+            engine = self._build_tts_engine(engine_id)
+        except Exception as exc:
+            logger.exception("Failed to initialize TTS engine %s", engine_id)
+            self.cmb_tts_engine.blockSignals(True)
+            idx = self.cmb_tts_engine.findData(previous_id)
+            if idx >= 0:
+                self.cmb_tts_engine.setCurrentIndex(idx)
+            self.cmb_tts_engine.blockSignals(False)
+            self._show_friendly_error("TTS Engine Error", f"Could not initialize TTS engine '{engine_id}'.", str(exc))
+            return
+        self._tts_engine_id = engine_id
+        self.tts_engine = engine
+        self.settings.active_tts_engine = engine_id
+        self.settings.save(self.paths.settings_file)
+        self._apply_tts_engine_selection()
+        self._refresh_readiness_badges()
+        self._log(f"TTS engine selected: {get_tts_engine_spec(engine_id).display_name}")
+
+    def _is_tts_engine_ready(self) -> tuple[bool, str]:
+        spec = get_tts_engine_spec(self._tts_engine_id)
+        if self._tts_engine_id == "edge_warp":
+            config = getattr(self.tts_engine, "warp_config", None)
+            if config is not None and not config.direct:
+                if not proxy_port_open(config.proxy, timeout=0.4):
+                    return False, "Open Cloudflare One Client (Connected, Local proxy)"
+                return True, f"{spec.display_name} (WARP on)"
+            return True, f"{spec.display_name} (Direct)"
+        return True, spec.display_name
 
     # ------------------------------------------------------------------ Design & Preview Sync
     def _current_voice_mode(self) -> str:
@@ -1861,6 +1937,7 @@ class MainWindow(FluentWindow):
             self.btn_batch_out_dir,
             self.cmb_batch_preset,
             self.btn_run_batch,
+            getattr(self, "cmb_tts_engine", None),
         ):
             if btn is not None:
                 btn.setEnabled(not busy)
@@ -1951,12 +2028,15 @@ class MainWindow(FluentWindow):
         stt_ok, stt_hint = self._is_model_usable(self.settings.active_stt_model)
         gen_ok, gen_hint = self._is_model_usable(self.settings.active_gender_model)
         tr_ok, tr_hint = self._is_provider_configured()
+        tts_ok, tts_hint = self._is_tts_engine_ready()
 
         self.lbl_ready_sep.setText("● Vocals: Ready" if sep_ok else f"○ Vocals: {sep_hint}")
         self.lbl_ready_stt.setText("● STT: Ready" if stt_ok else f"○ STT: {stt_hint}")
         if hasattr(self, "lbl_ready_gen"):
             self.lbl_ready_gen.setText("● Gender: Ready" if gen_ok else f"○ Gender: {gen_hint}")
         self.lbl_ready_tr.setText(f"● Translate: {tr_hint}" if tr_ok else f"○ Translate: {tr_hint}")
+        if hasattr(self, "lbl_ready_tts"):
+            self.lbl_ready_tts.setText(f"● TTS: {tts_hint}" if tts_ok else f"○ TTS: {tts_hint}")
 
     def _ensure_model_ready(self, model_id: str, step_num: int, feature_name: str) -> bool:
         """Proactively guide users to install a missing AI model or fix missing optional packages."""
@@ -2275,9 +2355,11 @@ class MainWindow(FluentWindow):
         ws = self.project_store.project_workspace(self.project.id)
         male_v, female_v = self._resolved_voices()
         target = str(self.cmb_tgt_lang.currentData() or "km")
+        tts_label = get_tts_engine_spec(self._tts_engine_id).display_name
+        tts_engine = self.tts_engine
 
         def _work(cb):
-            return self.tts_engine.synthesize_segments(
+            return tts_engine.synthesize_segments(
                 self.project.segments,
                 project_dub_root=ws / "dub",
                 male_voice=male_v,
@@ -2290,7 +2372,7 @@ class MainWindow(FluentWindow):
         def _done(res):
             run_dir, rate = res  # type: ignore[misc]
             self.dubbing_table.set_segments(self.project.segments)
-            self._log(f"Edge TTS batch complete ({rate * 100:.1f}% success) -> {run_dir}")
+            self._log(f"{tts_label} batch complete ({rate * 100:.1f}% success) -> {run_dir}")
 
         self._start_worker(_work, _done)
 
@@ -2338,12 +2420,14 @@ class MainWindow(FluentWindow):
         prov = self.settings.active_translation_provider
         tr_model, tr_base_url = self._resolve_translation_params(prov)
         gguf = self.model_manager.model_dir("qwen3-4b-gguf") / "Qwen3-4B-Q4_K_M.gguf"
+        tts_label = get_tts_engine_spec(self._tts_engine_id).display_name
+        tts_engine = self.tts_engine
 
         def _work(cb):
             vocals_path = self.project.vocals_wav
             bgm_path = self.project.bgm_wav
 
-            # If we already have translated segments (e.g. resuming after partial Edge TTS), skip straight to finishing TTS!
+            # If we already have translated segments (e.g. resuming after partial TTS), skip straight to finishing TTS!
             already_translated = (
                 bool(self.project.segments)
                 and all((s.translated_text or "").strip() for s in self.project.segments)
@@ -2351,8 +2435,8 @@ class MainWindow(FluentWindow):
             if already_translated:
                 segs = self.project.segments
                 self._apply_voice_mode_to_segments(segs)
-                cb(50, f"Auto Dub Resume: keeping {len(segs)} translated lines, finishing Edge TTS...")
-                run_dir, rate = self.tts_engine.synthesize_segments(
+                cb(50, f"Auto Dub Resume: keeping {len(segs)} translated lines, finishing {tts_label}...")
+                run_dir, rate = tts_engine.synthesize_segments(
                     segs,
                     project_dub_root=ws / "dub",
                     male_voice=male_v,
@@ -2447,9 +2531,9 @@ class MainWindow(FluentWindow):
                 if prov == "offline_qwen3":
                     GLOBAL_MEMORY_REGISTRY.unload_slot("translation")
 
-                # Step 4: Generate Edge TTS (74% -> 100%)
-                cb(75, "Auto Dub [4/4]: Synthesizing dubbed voice track...")
-                run_dir, rate = self.tts_engine.synthesize_segments(
+                # Step 4: Generate TTS with the selected engine (74% -> 100%)
+                cb(75, f"Auto Dub [4/4]: Synthesizing dubbed voice track ({tts_label})...")
+                run_dir, rate = tts_engine.synthesize_segments(
                     segs,
                     project_dub_root=ws / "dub",
                     male_voice=male_v,
@@ -2769,6 +2853,7 @@ class MainWindow(FluentWindow):
         snap_gen_model = self.settings.active_gender_model
         snap_prov = self.settings.active_translation_provider
         snap_tr_model, snap_tr_base_url = self._resolve_translation_params(snap_prov)
+        snap_tts_label = get_tts_engine_spec(self._tts_engine_id).display_name
         snap_ffmpeg = self.settings.ffmpeg_custom_path
         snap_duck_on = self.settings.ducking_enabled
         snap_duck_db = self.settings.ducking_threshold_db
@@ -2925,7 +3010,7 @@ class MainWindow(FluentWindow):
                     if _check_cancel():
                         raise InterruptedError("Stopped by user")
 
-                    _emit_step(0.74, f"5/6 Generating Edge TTS ({len(segs)} lines)...")
+                    _emit_step(0.74, f"5/6 Generating {snap_tts_label} ({len(segs)} lines)...")
                     self.tts_engine.synthesize_segments(
                         segs,
                         ws / "dub",
