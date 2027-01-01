@@ -5,7 +5,8 @@ param(
     [string]$PythonExe = ".\.venv\Scripts\python.exe",
     [string]$Version = "1.0.0",
     [switch]$SkipInstaller,
-    [switch]$FullPyTorch
+    [switch]$FullPyTorch,
+    [switch]$BundleGateways
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,9 +29,27 @@ if (-not (Test-Path $PythonExe)) {
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to install Edge TTS (WARP) dependencies (edge-tts>=7.4.3, aiohttp-socks>=0.8.0)."
 }
-& $PythonExe -c "import aiohttp_socks, importlib.metadata as m; print('Edge TTS (WARP) deps OK: edge-tts', m.version('edge-tts'), '| aiohttp-socks', m.version('aiohttp-socks'))"
+& $PythonExe -c "import aiohttp_socks, certifi, importlib.metadata as m; import app.core.local_gateways, app.engines.translator, app.ui.providers_dialog, app.ui.main_window; print('Core + WARP + Local Gateways imports OK | edge-tts', m.version('edge-tts'), '| aiohttp-socks', m.version('aiohttp-socks'))"
 if ($LASTEXITCODE -ne 0) {
-    throw "Edge TTS (WARP) dependencies failed to import. Check pip output above."
+    throw "Pre-build import verification failed (Edge TTS WARP / Local AI Gateways / certifi). Check .venv packages."
+}
+
+# Optional: pre-stage official 9Router + Gemini Web2API under tools\ when -BundleGateways is passed
+$ExtraDataArgs = @()
+if ($BundleGateways) {
+    Write-Host "Pre-staging official Local AI Gateways into tools\ (-BundleGateways)..." -ForegroundColor Cyan
+    & $PythonExe -c "from pathlib import Path; from app.core.local_gateways import LocalGatewayManager, GATEWAY_9ROUTER, GATEWAY_GEMINI_WEB2API; m = LocalGatewayManager(Path('tools')); p1 = m.install_gateway(GATEWAY_9ROUTER); p2 = m.install_gateway(GATEWAY_GEMINI_WEB2API); print('Staged gateways:', p1, '|', p2)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed staging official gateways into tools\. Ensure Node.js/npm and internet access are available."
+    }
+}
+if (Test-Path "tools\9router") {
+    Write-Host "Bundling pre-staged 9Router from tools\9router" -ForegroundColor Green
+    $ExtraDataArgs += @("--add-data", "tools\9router;tools\9router")
+}
+if (Test-Path "tools\gemini-web2api") {
+    Write-Host "Bundling pre-staged Gemini Web2API from tools\gemini-web2api" -ForegroundColor Green
+    $ExtraDataArgs += @("--add-data", "tools\gemini-web2api;tools\gemini-web2api")
 }
 
 # Locate FFmpeg + FFprobe essentials to bundle alongside the app
@@ -107,15 +126,19 @@ $PyInstallerArgs = @(
     "--hidden-import", "python_socks",
     "--collect-submodules", "aiohttp_socks",
     "--collect-submodules", "python_socks",
+    "--hidden-import", "app.core.local_gateways",
+    "--hidden-import", "app.core.local_server_bridge",
     "--hidden-import", "app.engines.edge_warp_tts_engine",
     "--hidden-import", "app.engines.tts_registry",
+    "--hidden-import", "app.ui.timeline_widget",
     "--hidden-import", "safetensors",
     "--hidden-import", "safetensors.numpy",
     "--hidden-import", "pydantic",
     "--hidden-import", "fastapi",
     "--hidden-import", "httpx",
-    "--hidden-import", "diskcache"
-) + $ExtraFullArgs + $ExcludeArgs + $AddBinArgs + @("app\main.py")
+    "--hidden-import", "diskcache",
+    "--hidden-import", "certifi"
+) + $ExtraFullArgs + $ExtraDataArgs + $ExcludeArgs + $AddBinArgs + @("app\main.py")
 
 Write-Host "Running PyInstaller --onedir..." -ForegroundColor Yellow
 & $PythonExe @PyInstallerArgs

@@ -45,6 +45,7 @@ from app.core.config import (
     configure_logging,
 )
 from app.core.key_store import KeyPoolManager
+from app.core.local_gateways import GatewayConfig, LocalGatewayManager
 from app.core.local_server_bridge import LocalServerBridge
 from app.core.model_manager import ModelManager
 from app.core.project_store import ProjectStore
@@ -126,6 +127,22 @@ def main() -> int:
     if settings.active_translation_provider == "local_web_api":
         local_server.start()
 
+    def _get_gw_cfg(gid: str) -> GatewayConfig:
+        d = settings.get_gateway_settings(gid)
+        return GatewayConfig(
+            gateway_id=gid,
+            endpoint=d["endpoint"],
+            translate_model=d["translate_model"],
+            asr_model=d["asr_model"],
+            api_key=d["api_key"],
+        )
+
+    gateway_manager = LocalGatewayManager(
+        gateways_dir=paths.gateways,
+        config_getter=_get_gw_cfg,
+        custom_ffmpeg=settings.ffmpeg_custom_path,
+    )
+
     # Register bundled Khmer TTF fonts & Segoe UI substitutions before creating UI
     register_bundled_khmer_fonts()
 
@@ -140,6 +157,7 @@ def main() -> int:
         model_manager=model_manager,
         key_pool=key_pool,
         local_server=local_server,
+        gateway_manager=gateway_manager,
     )
     instance_guard.activationRequested.connect(lambda: bring_window_to_front(window))
     app.aboutToQuit.connect(window.shutdown_for_quit)

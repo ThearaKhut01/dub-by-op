@@ -35,6 +35,7 @@ class StoragePaths:
     settings_file: Path
     db_file: Path
     cuda_pack: Path
+    gateways: Path
 
     @classmethod
     def resolve(cls, override_root: Optional[Path] = None) -> "StoragePaths":
@@ -57,6 +58,7 @@ class StoragePaths:
             settings_file=root / "settings.json",
             db_file=root / "projects" / "dub_by_op.db",
             cuda_pack=root / "models" / "cuda_pack",
+            gateways=root / "gateways",
         )
         paths.ensure_directories()
         return paths
@@ -70,6 +72,7 @@ class StoragePaths:
             self.models / "gender",
             self.models / "translation",
             self.cuda_pack,
+            self.gateways,
             self.cache_tts,
             self.overlays,
             self.projects,
@@ -279,9 +282,68 @@ class AppSettings:
     local_web_browser: str = "auto"
     gemini_model: str = "gemini-3.8-flash"
     openai_model: str = "gpt-4o-mini"
+    # Local Open-Source AI Gateways (9Router port 20128 & Gemini Web2API port 8007)
+    gateway_9router_endpoint: str = "http://127.0.0.1:20128/v1"
+    gateway_9router_translate_model: str = ""
+    gateway_9router_asr_model: str = ""
+    gateway_9router_api_key: str = ""
+    gateway_gemini_web2api_endpoint: str = "http://127.0.0.1:8007/v1"
+    gateway_gemini_web2api_translate_model: str = "gemini-auto"
+    gateway_gemini_web2api_asr_model: str = "gemini-auto"
+    gateway_gemini_web2api_api_key: str = ""
     last_project_id: str = ""
     window_geometry: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
+
+    def get_gateway_settings(self, gateway_id: str) -> Dict[str, str]:
+        gid = (gateway_id or "").strip().lower()
+        if gid in ("9router", "gateway:9router"):
+            return {
+                "endpoint": self.gateway_9router_endpoint or "http://127.0.0.1:20128/v1",
+                "translate_model": self.gateway_9router_translate_model or "",
+                "asr_model": self.gateway_9router_asr_model or "",
+                "api_key": self.gateway_9router_api_key or "",
+            }
+        if gid in ("gemini_web2api", "gemini-web2api", "gateway:gemini_web2api"):
+            return {
+                "endpoint": self.gateway_gemini_web2api_endpoint or "http://127.0.0.1:8007/v1",
+                "translate_model": self.gateway_gemini_web2api_translate_model or "gemini-auto",
+                "asr_model": self.gateway_gemini_web2api_asr_model or "gemini-auto",
+                "api_key": self.gateway_gemini_web2api_api_key or "",
+            }
+        raise ValueError(f"Unknown gateway id: {gateway_id}")
+
+    def set_gateway_settings(
+        self,
+        gateway_id: str,
+        *,
+        endpoint: Optional[str] = None,
+        translate_model: Optional[str] = None,
+        asr_model: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ) -> None:
+        gid = (gateway_id or "").strip().lower()
+        if gid in ("9router", "gateway:9router"):
+            if endpoint is not None:
+                self.gateway_9router_endpoint = endpoint.strip() or "http://127.0.0.1:20128/v1"
+            if translate_model is not None:
+                self.gateway_9router_translate_model = translate_model.strip()
+            if asr_model is not None:
+                self.gateway_9router_asr_model = asr_model.strip()
+            if api_key is not None:
+                self.gateway_9router_api_key = api_key.strip()
+            return
+        if gid in ("gemini_web2api", "gemini-web2api", "gateway:gemini_web2api"):
+            if endpoint is not None:
+                self.gateway_gemini_web2api_endpoint = endpoint.strip() or "http://127.0.0.1:8007/v1"
+            if translate_model is not None:
+                self.gateway_gemini_web2api_translate_model = translate_model.strip() or "gemini-auto"
+            if asr_model is not None:
+                self.gateway_gemini_web2api_asr_model = asr_model.strip() or "gemini-auto"
+            if api_key is not None:
+                self.gateway_gemini_web2api_api_key = api_key.strip()
+            return
+        raise ValueError(f"Unknown gateway id: {gateway_id}")
 
     @classmethod
     def load(cls, path: Path) -> "AppSettings":

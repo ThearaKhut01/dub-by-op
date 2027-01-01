@@ -226,10 +226,12 @@ class TranslationEngine:
         key_pool: KeyPoolManager,
         prefer_gpu: bool = True,
         request_fn: Optional[Callable[..., Dict[str, object]]] = None,
+        gateway_manager: Optional[object] = None,
     ) -> None:
         self.key_pool = key_pool
         self.prefer_gpu = prefer_gpu
         self._http_post = request_fn or _http_post_json
+        self.gateway_manager = gateway_manager
         self._llama = None
         self._llama_path: Optional[Path] = None
 
@@ -468,6 +470,141 @@ class TranslationEngine:
                 raise
         raise RuntimeError(f"Local Web API translation failed after retries: {last_err}") from last_err
 
+    def _build_gateway_prompt(
+        self,
+        lines: List[str],
+        target_lang: str,
+        strict_retry: bool = False,
+        gender_hints: Optional[List[str]] = None,
+    ) -> str:
+        """Build the structured bullet-list dubbing prompt with inline [speaker: ...] tags for local AI gateways."""
+        is_km = (target_lang or "km").strip().lower().startswith("km")
+        target_name = "Khmer" if is_km else target_lang
+        hints = [
+            (gender_hints[i] if (gender_hints and i < len(gender_hints) and gender_hints[i] in ("male", "female", "unknown")) else "unknown")
+            for i in range(len(lines))
+        ]
+        rules: List[str] = []
+        if is_km:
+            rules.extend(
+                [
+                    '- Use Khmer (Cambodian) Unicode letters (U+1780–U+17FF). Write natural spoken Khmer (Cambodian script), 100% pure Khmer output only.',
+                    '- NEVER use Thai, Chinese, Japanese, or Korean characters.',
+                    '- Put natural spaces between clauses and phrases (not between every word).',
+                    '- End statements with the Khmer khan "។" (no space before it).',
+                    '- Never start a line with "...".',
+                ]
+            )
+            if strict_retry:
+                rules.append("- PREVIOUS OUTPUT CONTAINED FORBIDDEN THAI/CJK CHARACTERS. REWRITE IN 100% PURE KHMER ONLY.")
+        rules.extend(
+            [
+                "- Keep every line concise for dubbing.",
+                "- Each input line ends with a [speaker: male|female|unknown] tag from voice detection. NEVER guess or change "
+                "the speaker's gender: use the tagged gender for pronouns, grammatical gender, titles, and address terms in the "
+                "translation. If the tag is 'unknown', do not invent a gender; use neutral wording where possible.",
+                "- Do NOT include the [speaker: ...] tags in your translated output.",
+                "- Keep the exact same count and order as the input lines: never merge, skip, or reorder lines.",
+                f"- Reply ONLY with a valid JSON array of {len(lines)} translated strings (or numbered [1]..[{len(lines)}] lines), no extra explanation.",
+            ]
+        )
+        numbered = "\n".join(
+            f"[{i + 1}] {(txt or '').strip()}  [speaker: {hints[i]}]"
+            for i, txt in enumerate(lines)
+        )
+        return (
+            f"Translate the subtitle lines below into {target_name} for dubbing.\n\n"
+            f"Rules:\n"
+            + "\n".join(rules)
+            + f"\n\nInput:\n{numbered}"
+        )
+
+    def _translate_local_gateway(
+        self,
+        gateway_id: str,
+        lines: List[str],
+        target_lang: str,
+        base_url: str = "",
+        model: str = "",
+        strict_retry: bool = False,
+        gender_hints: Optional[List[str]] = None,
+        api_key: str = "",
+    ) -> List[str]:
+        """Translate via local OpenAI-compatible AI gateway (9Router port 20128 or Gemini Web2API port 8007)."""
+        prompt = self._build_gateway_prompt(lines, target_lang, strict_retry=strict_retry, gender_hints=gender_hints)
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a professional video dubbing translator. Follow every rule strictly and return only the translated lines.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+        echo_tag = re.compile(r"\s*\[speaker:\s*(?:male|female|unknown)\]\s*$", flags=re.IGNORECASE)
+        last_err: Optional[BaseException] = None
+        for attempt in range(2):
+            try:
+                if self.gateway_manager is not None:
+                    raw_text, used_model, eff_gid = self.gateway_manager.chat_completions(  # type: ignore[attr-defined]
+                        gateway_id,
+                        messages=messages,
+                        model=model,
+                        temperature=0.2,
+                        timeout=120.0,
+                        allow_fallback=True,
+                    )
+                else:
+                    ep = (base_url or "").strip().rstrip("/")
+                    if not ep:
+                        ep = "http://127.0.0.1:20128/v1" if gateway_id == "9router" else "http://127.0.0.1:8007/v1"
+                    if not ep.lower().endswith("/v1"):
+                        ep += "/v1"
+                    headers = {"Content-Type": "application/json"}
+                    if api_key:
+                        headers["Authorization"] = f"Bearer {api_key}"
+                    payload = {
+                        "model": model or ("gemini-auto" if gateway_id == "gemini_web2api" else ""),
+                        "temperature": 0.2,
+                        "messages": messages,
+                    }
+                    resp = self._http_post(ep + "/chat/completions", payload, headers, timeout=120.0)
+                    choices = resp.get("choices") or []
+                    if not choices:
+                        raise ValueError(f"{gateway_id} returned empty choices")
+                    raw_text = str(choices[0].get("message", {}).get("content", ""))
+                    used_model = str(payload["model"] or gateway_id)
+                    eff_gid = gateway_id
+
+                parsed = [echo_tag.sub("", line).strip() for line in parse_web_gemini_reply(raw_text, len(lines))]
+                self.key_pool.record_event(
+                    eff_gid,
+                    used_model,
+                    f"200 OK ({len(parsed)} lines translated)",
+                    "ok",
+                )
+                return parsed
+            except ValueError as exc:
+                last_err = exc
+                self.key_pool.record_event(
+                    gateway_id,
+                    model or "auto",
+                    f"Format retry ({attempt + 1}/2): {str(exc)[:80]}",
+                    "error",
+                )
+                if attempt < 1:
+                    time.sleep(0.4)
+                    continue
+                raise
+            except Exception as exc:
+                last_err = exc
+                self.key_pool.record_event(
+                    gateway_id,
+                    model or "auto",
+                    f"Error: {str(exc)[:100]}",
+                    "error",
+                )
+                raise
+        raise RuntimeError(f"{gateway_id} translation failed: {last_err}") from last_err
+
     def _google_translate_request(self, text: str, target_lang: str) -> str:
         """Send a single POST request across Google Translate free mirrors with automatic 429 failover & backoff."""
         tl = urllib.parse.quote(target_lang)
@@ -667,6 +804,17 @@ class TranslationEngine:
                 strict_retry=strict_retry,
                 gender_hints=hints,
             )
+        if prov in ("9router", "gemini_web2api"):
+            return self._translate_local_gateway(
+                prov,
+                lines,
+                target_lang,
+                base_url=custom_base_url,
+                model=model,
+                strict_retry=strict_retry,
+                gender_hints=hints,
+                api_key=(explicit_keys[0] if explicit_keys else ""),
+            )
         if prov == "google_translate":
             return self._translate_google_free(lines, target_lang)
         if prov == "offline_qwen3":
@@ -745,8 +893,9 @@ class TranslationEngine:
 
         # Remote LLM/API providers batch independently, so multiple batches can run in parallel
         # while result order is restored below. Local/offline providers stay sequential.
-        parallel_providers = {"gemini", "openai", "custom_openai", "local_web_api"}
-        workers = min(4, len(batch_list)) if norm_prov in parallel_providers and len(batch_list) > 1 else 1
+        parallel_providers = {"gemini", "openai", "custom_openai", "local_web_api", "9router", "gemini_web2api"}
+        max_w = 2 if norm_prov in ("9router", "gemini_web2api") else 4
+        workers = min(max_w, len(batch_list)) if norm_prov in parallel_providers and len(batch_list) > 1 else 1
 
         ordered_rows: List[Tuple[DubSegment, str, str]] = []
         done_lines = 0

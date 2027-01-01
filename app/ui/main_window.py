@@ -77,6 +77,7 @@ from app.core.config import (
     detect_hardware,
 )
 from app.core.key_store import KeyPoolManager
+from app.core.local_gateways import GatewayConfig, LocalGatewayManager
 from app.core.local_server_bridge import LocalServerBridge
 from app.core.media_utils import extract_audio_wav, probe_media
 from app.core.model_manager import ModelManager
@@ -279,6 +280,7 @@ class MainWindow(FluentWindow):
         model_manager: ModelManager,
         key_pool: KeyPoolManager,
         local_server: Optional[LocalServerBridge] = None,
+        gateway_manager: Optional[LocalGatewayManager] = None,
     ) -> None:
         super().__init__()
         self.paths = paths
@@ -291,6 +293,17 @@ class MainWindow(FluentWindow):
             base_url=settings.local_web_base_url,
             default_browser=settings.local_web_browser,
         )
+        if gateway_manager is not None:
+            self.gateway_manager = gateway_manager
+        else:
+            self.gateway_manager = LocalGatewayManager(
+                gateways_dir=paths.gateways,
+                config_getter=lambda gid: GatewayConfig(
+                    gateway_id=gid,
+                    **settings.get_gateway_settings(gid),
+                ),
+                custom_ffmpeg=settings.ffmpeg_custom_path,
+            )
         self.model_downloads = ModelDownloadCoordinator(self.model_manager, parent=self)
         self.model_downloads.finished_ok.connect(self._on_background_model_downloaded)
         self.model_downloads.failed.connect(self._on_background_model_download_failed)
@@ -302,7 +315,11 @@ class MainWindow(FluentWindow):
         self.stt_sensevoice = SenseVoiceSTTEngine(prefer_gpu=prefer_gpu)
         self.stt_whisper = FasterWhisperSTTEngine(prefer_gpu=prefer_gpu)
         self.gender_engine = GenderClassifierEngine(prefer_gpu=prefer_gpu)
-        self.translator = TranslationEngine(key_pool=key_pool, prefer_gpu=prefer_gpu)
+        self.translator = TranslationEngine(
+            key_pool=key_pool,
+            prefer_gpu=prefer_gpu,
+            gateway_manager=self.gateway_manager,
+        )
         self._tts_engine_id = normalize_tts_engine_id(settings.active_tts_engine)
         self.tts_engine: EdgeTTSEngine = self._build_tts_engine(self._tts_engine_id)
         self.exporter = VideoExporter(
@@ -582,6 +599,8 @@ class MainWindow(FluentWindow):
             self.model_downloads.cancel_all()
         if self.local_server is not None:
             self.local_server.stop()
+        if hasattr(self, "gateway_manager") and self.gateway_manager is not None:
+            self.gateway_manager.stop_all()
         if hasattr(self, "project_store") and self.project_store is not None:
             self.project_store.close()
         GLOBAL_MEMORY_REGISTRY.unload_all()
@@ -1987,6 +2006,17 @@ class MainWindow(FluentWindow):
 
     def _is_model_usable(self, model_id: str) -> tuple[bool, str]:
         """Return (usable, hint) checking download state, disk installation, and optional runtime packages."""
+        if (model_id or "").startswith("gateway:"):
+            gw_id = model_id.split(":", 1)[1]
+            label = "9Router" if gw_id == "9router" else "Gemini Web2API"
+            st = self.gateway_manager.cached_status(gw_id)
+            if st is None:
+                return True, f"{label} STT"
+            if st.running and st.ready:
+                return True, f"{label} Ready"
+            if st.running and st.needs_login:
+                return False, f"{label}: Sign In"
+            return False, f"Start {label}"
         if hasattr(self, "model_downloads") and self.model_downloads.is_downloading(model_id):
             return False, "Downloading..."
         if not self.model_manager.is_installed(model_id):
@@ -2005,6 +2035,16 @@ class MainWindow(FluentWindow):
             return True, "Ready"
         if p == "web_gemini":
             return True, "Copy/Paste"
+        if p in ("9router", "gemini_web2api"):
+            label = "9Router" if p == "9router" else "Gemini Web2API"
+            st = self.gateway_manager.cached_status(p)
+            if st is None:
+                return True, f"{label} (Local)"
+            if st.running and st.ready:
+                return True, f"{label} Ready"
+            if st.running and st.needs_login:
+                return False, f"{label}: Sign In"
+            return False, f"Start {label}"
         if p == "local_web_api":
             if self.local_server is None:
                 return False, "Server offline"
@@ -2040,6 +2080,25 @@ class MainWindow(FluentWindow):
 
     def _ensure_model_ready(self, model_id: str, step_num: int, feature_name: str) -> bool:
         """Proactively guide users to install a missing AI model or fix missing optional packages."""
+        if (model_id or "").startswith("gateway:"):
+            gw_id = model_id.split(":", 1)[1]
+            st = self.gateway_manager.cached_status(gw_id)
+            if st is not None and not st.running:
+                label = "9Router (Port 20128)" if gw_id == "9router" else "Gemini Web2API (Port 8007)"
+                box = FluentMessageDialog(
+                    f"{APP_NAME} — Gateway Not Running",
+                    f"{label} is selected for {feature_name} but is currently stopped.\n\n"
+                    "Open Providers → Local AI Gateways to start it (or switch back to a local STT model in Models).",
+                    self,
+                    ok_text="Open Local Gateways",
+                    cancel_text="Cancel",
+                )
+                if box.exec():
+                    self._open_providers_dialog(initial_page=3)
+                st2 = self.gateway_manager.cached_status(gw_id)
+                return bool(st2 is not None and st2.running)
+            return True
+
         spec = self.model_manager.get_spec(model_id)
         model_label = spec.name if spec else model_id
 
@@ -2108,6 +2167,9 @@ class MainWindow(FluentWindow):
     def _resolve_translation_params(self, prov: str) -> tuple[str, str]:
         if prov == "local_web_api":
             return self.settings.local_web_model, self.settings.local_web_base_url
+        if prov in ("9router", "gemini_web2api"):
+            cfg = self.settings.get_gateway_settings(prov)
+            return cfg["translate_model"], cfg["endpoint"]
         if prov == "gemini":
             return self.settings.gemini_model, self.settings.custom_openai_base_url
         if prov == "openai":
@@ -2117,6 +2179,24 @@ class MainWindow(FluentWindow):
     def _ensure_provider_ready(self) -> bool:
         prov = self.settings.active_translation_provider
         if prov in ("google_translate", "web_gemini"):
+            return True
+
+        if prov in ("9router", "gemini_web2api"):
+            st = self.gateway_manager.cached_status(prov)
+            if st is not None and not st.running:
+                label = "9Router (Port 20128)" if prov == "9router" else "Gemini Web2API (Port 8007)"
+                box = FluentMessageDialog(
+                    f"{APP_NAME} — Gateway Not Running",
+                    f"{label} is selected for translation but is not running yet.\n\n"
+                    "Click 'Open Local Gateways' to start it and verify account sign-in.",
+                    self,
+                    ok_text="Open Local Gateways",
+                    cancel_text="Cancel",
+                )
+                if box.exec():
+                    self._open_providers_dialog(initial_page=3)
+                st2 = self.gateway_manager.cached_status(prov)
+                return bool(st2 is not None and st2.running)
             return True
 
         if prov == "local_web_api":
@@ -2229,7 +2309,17 @@ class MainWindow(FluentWindow):
         def _work(cb):
             GLOBAL_MEMORY_REGISTRY.unload_slot("separator")
             try:
-                if stt_model.startswith("whisper-"):
+                if stt_model.startswith("gateway:"):
+                    gw_id = stt_model.split(":", 1)[1]
+                    gw_cfg = self.settings.get_gateway_settings(gw_id)
+                    segs = self.gateway_manager.transcribe_audio(
+                        gw_id,
+                        speech_audio,
+                        language=src_lang,
+                        model=gw_cfg.get("asr_model", ""),
+                        progress_cb=cb,
+                    )
+                elif stt_model.startswith("whisper-"):
                     segs = self.stt_whisper.transcribe(
                         speech_audio, model_id=stt_model, model_dir=stt_dir, language=src_lang, progress_cb=cb
                     )
@@ -2248,16 +2338,23 @@ class MainWindow(FluentWindow):
                             s.gender_source = "forced"
                             s.gender_confidence = 1.0
                     elif auto_gender:
-                        # Rule §3.3: Immediately run per-line Male/Female detection after STT completes
-                        self.gender_engine.detect_for_segments(
-                            speech_audio,
-                            segs,
-                            model_id=gender_model,
-                            model_dir=gender_dir,
-                            male_voice=male_v,
-                            female_voice=female_v,
-                            progress_cb=cb,
-                        )
+                        if stt_model.startswith("gateway:") and all(s.gender_source == "gateway_llm" for s in segs):
+                            for s in segs:
+                                s.voice_id = female_v if s.gender == "female" else male_v
+                        else:
+                            # Rule §3.3: Immediately run per-line Male/Female detection after STT completes
+                            self.gender_engine.detect_for_segments(
+                                speech_audio,
+                                segs,
+                                model_id=gender_model,
+                                model_dir=gender_dir,
+                                male_voice=male_v,
+                                female_voice=female_v,
+                                progress_cb=cb,
+                            )
+                    else:
+                        for s in segs:
+                            s.voice_id = female_v if s.gender == "female" else male_v
                 return segs
             finally:
                 GLOBAL_MEMORY_REGISTRY.unload_slot("stt")
@@ -2474,7 +2571,17 @@ class MainWindow(FluentWindow):
 
                 # Step 2: Transcribe + Auto-Gender (22% -> 52%)
                 cb(24, "Auto Dub [2/4]: Transcribing speech...")
-                if stt_model.startswith("whisper-"):
+                if stt_model.startswith("gateway:"):
+                    gw_id = stt_model.split(":", 1)[1]
+                    gw_cfg = self.settings.get_gateway_settings(gw_id)
+                    segs = self.gateway_manager.transcribe_audio(
+                        gw_id,
+                        speech_audio,
+                        language=src_lang,
+                        model=gw_cfg.get("asr_model", ""),
+                        progress_cb=lambda p, m: cb(24 + int(p * 0.20), f"[2/4] {m}"),
+                    )
+                elif stt_model.startswith("whisper-"):
                     segs = self.stt_whisper.transcribe(
                         speech_audio,
                         model_id=stt_model,
@@ -2503,16 +2610,23 @@ class MainWindow(FluentWindow):
                         s.gender_source = "forced"
                         s.gender_confidence = 1.0
                 elif auto_gender:
-                    self.gender_engine.detect_for_segments(
-                        speech_audio,
-                        segs,
-                        model_id=gender_model,
-                        model_dir=gender_dir,
-                        male_voice=male_v,
-                        female_voice=female_v,
-                        progress_cb=lambda p, m: cb(44 + int(p * 0.08), f"[2/4] {m}"),
-                    )
-                    GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
+                    if stt_model.startswith("gateway:") and all(s.gender_source == "gateway_llm" for s in segs):
+                        for s in segs:
+                            s.voice_id = female_v if s.gender == "female" else male_v
+                    else:
+                        self.gender_engine.detect_for_segments(
+                            speech_audio,
+                            segs,
+                            model_id=gender_model,
+                            model_dir=gender_dir,
+                            male_voice=male_v,
+                            female_voice=female_v,
+                            progress_cb=lambda p, m: cb(44 + int(p * 0.08), f"[2/4] {m}"),
+                        )
+                        GLOBAL_MEMORY_REGISTRY.unload_slot("gender")
+                else:
+                    for s in segs:
+                        s.voice_id = female_v if s.gender == "female" else male_v
 
                 # Checkpoint segments so Steps 1-3 & partial TTS progress are preserved even if a later step pauses
                 self.project.segments = segs
@@ -2946,7 +3060,18 @@ class MainWindow(FluentWindow):
 
                     _emit_step(0.32, "2/6 Transcribing speech...")
                     stt_dir = self.model_manager.model_dir(snap_stt_model)
-                    if snap_stt_model.startswith("whisper-"):
+                    if snap_stt_model.startswith("gateway:"):
+                        gw_id = snap_stt_model.split(":", 1)[1]
+                        gw_cfg = self.settings.get_gateway_settings(gw_id)
+                        segs = self.gateway_manager.transcribe_audio(
+                            gw_id,
+                            speech_wav,
+                            language=snap_src_lang,
+                            model=gw_cfg.get("asr_model", ""),
+                            progress_cb=lambda p, m: _emit_step(0.32 + 0.16 * (p / 100.0), f"2/6 {m}"),
+                            cancel_cb=_check_cancel,
+                        )
+                    elif snap_stt_model.startswith("whisper-"):
                         segs = self.stt_whisper.transcribe(
                             speech_wav,
                             snap_stt_model,
@@ -3132,6 +3257,7 @@ class MainWindow(FluentWindow):
             self.key_pool,
             self,
             local_server=self.local_server,
+            gateway_manager=self.gateway_manager,
             initial_page=initial_page,
         )
         dlg.exec()
