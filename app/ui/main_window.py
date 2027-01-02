@@ -54,6 +54,7 @@ from qfluentwidgets import (
     SegmentedWidget,
     SimpleCardWidget,
     Slider,
+    SmoothMode,
     SpinBox,
     StrongBodyLabel,
     SubtitleLabel,
@@ -369,6 +370,8 @@ class MainWindow(FluentWindow):
         self.resize(1520, 940)
         self.navigationInterface.setExpandWidth(200)
         self.navigationInterface.setCollapsible(True)
+        self.navigationInterface.setAcrylicEnabled(False)
+        self.navigationInterface.setIndicatorAnimationEnabled(False)
         self._build_ui()
         self._center_and_fit_to_screen()
         self._refresh_preset_dropdowns()
@@ -393,6 +396,7 @@ class MainWindow(FluentWindow):
         sidebar_scroll.setWidgetResizable(True)
         sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
         sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sidebar_scroll.setSmoothMode(SmoothMode.NO_SMOOTH, Qt.Orientation.Vertical)
         sidebar_scroll.setFixedWidth(292)
         sidebar_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 
@@ -413,6 +417,7 @@ class MainWindow(FluentWindow):
         self._studio_scroll.setWidgetResizable(True)
         self._studio_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._studio_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._studio_scroll.setSmoothMode(SmoothMode.NO_SMOOTH, Qt.Orientation.Vertical)
         self._studio_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
 
         workspace = QWidget(self._studio_scroll)
@@ -501,9 +506,10 @@ class MainWindow(FluentWindow):
         self.addSubInterface(self.batch_interface, FluentIcon.TILES, "Batch Queue")
         self.addSubInterface(self.log_interface, FluentIcon.COMMAND_PROMPT, "Live Log")
 
-        # Keep single smooth Windows 11 pop-up distance uniform across all 3 sub-interfaces
+        # Disable slow slide/pop-out animations on page switches so navigation feels instant
+        self.stackedWidget.view.setAnimationEnabled(False)
         for ani_info in self.stackedWidget.view.aniInfos:
-            ani_info.deltaY = 36
+            ani_info.deltaY = 0
 
         # Bottom navigation items: Models, Providers, Dark/Light Theme Toggle
         self.navigationInterface.addItem(
@@ -623,7 +629,7 @@ class MainWindow(FluentWindow):
     def switchTo(self, interface: QWidget) -> None:
         if self.stackedWidget.currentWidget() is interface:
             return
-        super().switchTo(interface)
+        self.stackedWidget.setCurrentWidget(interface, popOut=False)
 
     def _on_studio_preview_resized(self, new_height: int) -> None:
         self._studio_top_area.setFixedHeight(max(510, min(1100, int(new_height))))
@@ -1232,6 +1238,7 @@ class MainWindow(FluentWindow):
         self.tbl_batch.setRowCount(0)
         self.tbl_batch.setBorderVisible(True)
         self.tbl_batch.setBorderRadius(8)
+        self.tbl_batch.scrollDelagate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         self.tbl_batch.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_batch.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.tbl_batch.setHorizontalHeaderLabels(["Video File", "Preset", "Status", "Progress / Detail", "Action"])
@@ -1863,11 +1870,15 @@ class MainWindow(FluentWindow):
         def _reload_table() -> None:
             projects_ref.clear()
             projects_ref.extend(self.project_store.list_projects())
-            tbl.setRowCount(len(projects_ref))
-            for r, p in enumerate(projects_ref):
-                tbl.setItem(r, 0, QTableWidgetItem(p["name"]))
-                tbl.setItem(r, 1, QTableWidgetItem(p["updated_at"]))
-                tbl.setItem(r, 2, QTableWidgetItem(Path(p["source_video"]).name if p["source_video"] else "—"))
+            tbl.setUpdatesEnabled(False)
+            try:
+                tbl.setRowCount(len(projects_ref))
+                for r, p in enumerate(projects_ref):
+                    tbl.setItem(r, 0, QTableWidgetItem(p["name"]))
+                    tbl.setItem(r, 1, QTableWidgetItem(p["updated_at"]))
+                    tbl.setItem(r, 2, QTableWidgetItem(Path(p["source_video"]).name if p["source_video"] else "—"))
+            finally:
+                tbl.setUpdatesEnabled(True)
             has_rows = len(projects_ref) > 0
             btn_open.setEnabled(has_rows)
             btn_remove.setEnabled(has_rows)
@@ -2983,25 +2994,29 @@ class MainWindow(FluentWindow):
         self.tbl_batch.setCellWidget(row, 4, act_w)
 
     def _refresh_batch_table(self) -> None:
-        self.tbl_batch.setRowCount(len(self.batch_jobs))
-        for r, job in enumerate(self.batch_jobs):
-            self.tbl_batch.setRowHeight(r, 38)
-            f_item = QTableWidgetItem(Path(job.video_path).name)
-            f_item.setToolTip(f"Source: {job.video_path}\nOutput: {job.output_path}")
-            p_item = QTableWidgetItem(job.preset_name)
-            st_key = (job.status or "queued").lower()
-            label, color = self._batch_status_style(st_key)
-            s_item = QTableWidgetItem(label)
-            s_item.setForeground(color)
-            detail = job.message or ("Waiting..." if st_key == "queued" else "")
-            m_item = QTableWidgetItem(detail)
-            m_item.setToolTip(detail)
+        self.tbl_batch.setUpdatesEnabled(False)
+        try:
+            self.tbl_batch.setRowCount(len(self.batch_jobs))
+            for r, job in enumerate(self.batch_jobs):
+                self.tbl_batch.setRowHeight(r, 38)
+                f_item = QTableWidgetItem(Path(job.video_path).name)
+                f_item.setToolTip(f"Source: {job.video_path}\nOutput: {job.output_path}")
+                p_item = QTableWidgetItem(job.preset_name)
+                st_key = (job.status or "queued").lower()
+                label, color = self._batch_status_style(st_key)
+                s_item = QTableWidgetItem(label)
+                s_item.setForeground(color)
+                detail = job.message or ("Waiting..." if st_key == "queued" else "")
+                m_item = QTableWidgetItem(detail)
+                m_item.setToolTip(detail)
 
-            self.tbl_batch.setItem(r, 0, f_item)
-            self.tbl_batch.setItem(r, 1, p_item)
-            self.tbl_batch.setItem(r, 2, s_item)
-            self.tbl_batch.setItem(r, 3, m_item)
-            self._set_batch_row_action_widget(r, job)
+                self.tbl_batch.setItem(r, 0, f_item)
+                self.tbl_batch.setItem(r, 1, p_item)
+                self.tbl_batch.setItem(r, 2, s_item)
+                self.tbl_batch.setItem(r, 3, m_item)
+                self._set_batch_row_action_widget(r, job)
+        finally:
+            self.tbl_batch.setUpdatesEnabled(True)
 
     def _run_batch_queue(self) -> None:
         if not self.batch_jobs:

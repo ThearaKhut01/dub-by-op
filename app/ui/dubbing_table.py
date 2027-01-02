@@ -20,6 +20,7 @@ from qfluentwidgets import (
     FluentIcon,
     PrimaryPushButton,
     PushButton,
+    SmoothMode,
     StrongBodyLabel,
     TableWidget,
     TogglePushButton,
@@ -128,6 +129,7 @@ class DubbingTableWidget(QWidget):
         self.table.setRowCount(0)
         self.table.setBorderVisible(True)
         self.table.setBorderRadius(8)
+        self.table.scrollDelagate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         self.table.setHorizontalHeaderLabels(["#", "Time", "Voice (M / F)", "Source", "Dubbed Text", "Actions"])
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -182,6 +184,7 @@ class DubbingTableWidget(QWidget):
 
     def _rebuild_table(self) -> None:
         self._populating = True
+        self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(self._segments))
             khmer_font = QFont(get_preferred_khmer_font(), 11)
@@ -257,6 +260,7 @@ class DubbingTableWidget(QWidget):
                 act_l.addWidget(btn_del)
                 self.table.setCellWidget(row, 5, act_w)
         finally:
+            self.table.setUpdatesEnabled(True)
             self._populating = False
         self._update_summary()
 

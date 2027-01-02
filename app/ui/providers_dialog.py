@@ -37,6 +37,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SimpleCardWidget,
+    SmoothMode,
     StrongBodyLabel,
     SubtitleLabel,
     TableWidget,
@@ -350,6 +351,7 @@ class ProvidersDialog(QDialog):
         self.tbl_keys.setRowCount(0)
         self.tbl_keys.setBorderVisible(True)
         self.tbl_keys.setBorderRadius(8)
+        self.tbl_keys.scrollDelagate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         self.tbl_keys.setHorizontalHeaderLabels(["#", "Stored Key (Masked)", "Action"])
         self.tbl_keys.verticalHeader().setVisible(False)
         self.tbl_keys.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -409,6 +411,7 @@ class ProvidersDialog(QDialog):
         self.tbl_slots.setRowCount(0)
         self.tbl_slots.setBorderVisible(True)
         self.tbl_slots.setBorderRadius(8)
+        self.tbl_slots.scrollDelagate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         self.tbl_slots.setHorizontalHeaderLabels(["Slot", "Verified Gmail", "Status", "Rot / Req", "Action"])
         self.tbl_slots.verticalHeader().setVisible(False)
         self.tbl_slots.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -453,6 +456,7 @@ class ProvidersDialog(QDialog):
         self.tbl_health.setRowCount(0)
         self.tbl_health.setBorderVisible(True)
         self.tbl_health.setBorderRadius(8)
+        self.tbl_health.scrollDelagate.verticalSmoothScroll.setSmoothMode(SmoothMode.NO_SMOOTH)
         self.tbl_health.setHorizontalHeaderLabels(["Provider", "Slot / Key", "Status", "Cooldown", "OK / Err"])
         self.tbl_health.verticalHeader().setVisible(False)
         self.tbl_health.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -1020,53 +1024,57 @@ class ProvidersDialog(QDialog):
 
         slots = status.get("slots") or []
         login_busy = self._login_worker is not None and self._login_worker.isRunning()
-        self.tbl_slots.setRowCount(len(slots))
+        self.tbl_slots.setUpdatesEnabled(False)
+        try:
+            self.tbl_slots.setRowCount(len(slots))
 
-        for row, info in enumerate(slots):
-            self.tbl_slots.setRowHeight(row, 40)
-            sid = str(info.get("slot_id", ""))
-            email = str(info.get("email") or "—")
-            is_active = bool(info.get("active"))
-            is_avail = bool(info.get("available"))
-            cd = float(info.get("cooldown_remaining_seconds") or 0.0)
-            rot = int(info.get("cookie_rotation_count") or 0)
-            reqs = int(info.get("request_count") or 0)
+            for row, info in enumerate(slots):
+                self.tbl_slots.setRowHeight(row, 40)
+                sid = str(info.get("slot_id", ""))
+                email = str(info.get("email") or "—")
+                is_active = bool(info.get("active"))
+                is_avail = bool(info.get("available"))
+                cd = float(info.get("cooldown_remaining_seconds") or 0.0)
+                rot = int(info.get("cookie_rotation_count") or 0)
+                reqs = int(info.get("request_count") or 0)
 
-            if not is_active:
-                state_txt = "Empty"
-            elif is_avail:
-                state_txt = "Ready"
-            elif cd > 0:
-                state_txt = f"Cooldown {int(cd)}s"
-            else:
-                state_txt = "Auth Needed"
+                if not is_active:
+                    state_txt = "Empty"
+                elif is_avail:
+                    state_txt = "Ready"
+                elif cd > 0:
+                    state_txt = f"Cooldown {int(cd)}s"
+                else:
+                    state_txt = "Auth Needed"
 
-            self.tbl_slots.setItem(row, 0, QTableWidgetItem(sid))
-            self.tbl_slots.setItem(row, 1, QTableWidgetItem(email))
-            self.tbl_slots.setItem(row, 2, QTableWidgetItem(state_txt))
-            self.tbl_slots.setItem(row, 3, QTableWidgetItem(f"{rot} / {reqs}"))
+                self.tbl_slots.setItem(row, 0, QTableWidgetItem(sid))
+                self.tbl_slots.setItem(row, 1, QTableWidgetItem(email))
+                self.tbl_slots.setItem(row, 2, QTableWidgetItem(state_txt))
+                self.tbl_slots.setItem(row, 3, QTableWidgetItem(f"{rot} / {reqs}"))
 
-            cell = QWidget(self.tbl_slots)
-            cell_lay = QHBoxLayout(cell)
-            cell_lay.setContentsMargins(2, 2, 2, 2)
-            cell_lay.setSpacing(4)
+                cell = QWidget(self.tbl_slots)
+                cell_lay = QHBoxLayout(cell)
+                cell_lay.setContentsMargins(2, 2, 2, 2)
+                cell_lay.setSpacing(4)
 
-            btn_login = PushButton("Re-Login" if is_active else "Login", cell)
-            btn_login.setFixedHeight(28)
-            btn_login.setEnabled(not login_busy)
-            btn_login.clicked.connect(lambda _=False, s=sid: self._start_slot_login(s))
-            cell_lay.addWidget(btn_login)
+                btn_login = PushButton("Re-Login" if is_active else "Login", cell)
+                btn_login.setFixedHeight(28)
+                btn_login.setEnabled(not login_busy)
+                btn_login.clicked.connect(lambda _=False, s=sid: self._start_slot_login(s))
+                cell_lay.addWidget(btn_login)
 
-            if is_active:
-                btn_rm = TransparentToolButton(FluentIcon.DELETE, cell)
-                btn_rm.setFixedSize(28, 28)
-                btn_rm.setToolTip(f"Remove {sid} encrypted session")
-                btn_rm.installEventFilter(ToolTipFilter(btn_rm, 300, ToolTipPosition.TOP))
-                btn_rm.setEnabled(not login_busy)
-                btn_rm.clicked.connect(lambda _=False, s=sid: self._remove_slot(s))
-                cell_lay.addWidget(btn_rm)
+                if is_active:
+                    btn_rm = TransparentToolButton(FluentIcon.DELETE, cell)
+                    btn_rm.setFixedSize(28, 28)
+                    btn_rm.setToolTip(f"Remove {sid} encrypted session")
+                    btn_rm.installEventFilter(ToolTipFilter(btn_rm, 300, ToolTipPosition.TOP))
+                    btn_rm.setEnabled(not login_busy)
+                    btn_rm.clicked.connect(lambda _=False, s=sid: self._remove_slot(s))
+                    cell_lay.addWidget(btn_rm)
 
-            self.tbl_slots.setCellWidget(row, 4, cell)
+                self.tbl_slots.setCellWidget(row, 4, cell)
+        finally:
+            self.tbl_slots.setUpdatesEnabled(True)
 
     def _start_slot_login(self, slot_id: str) -> None:
         if self.local_server is None:
@@ -1160,15 +1168,19 @@ class ProvidersDialog(QDialog):
             self.ed_new_key.setPlaceholderText("Paste API key (stored securely in Windows Credential Manager)...")
 
         keys = self.key_pool.store.get_keys(prov)
-        self.tbl_keys.setRowCount(len(keys))
-        for i, key in enumerate(keys):
-            self.tbl_keys.setRowHeight(i, 38)
-            self.tbl_keys.setItem(i, 0, QTableWidgetItem(str(i + 1)))
-            self.tbl_keys.setItem(i, 1, QTableWidgetItem(mask_api_key(key)))
-            btn_rm = PushButton(FluentIcon.DELETE, "Remove", self.tbl_keys)
-            btn_rm.setFixedHeight(28)
-            btn_rm.clicked.connect(lambda _=False, idx=i: self._remove_key(idx))
-            self.tbl_keys.setCellWidget(i, 2, btn_rm)
+        self.tbl_keys.setUpdatesEnabled(False)
+        try:
+            self.tbl_keys.setRowCount(len(keys))
+            for i, key in enumerate(keys):
+                self.tbl_keys.setRowHeight(i, 38)
+                self.tbl_keys.setItem(i, 0, QTableWidgetItem(str(i + 1)))
+                self.tbl_keys.setItem(i, 1, QTableWidgetItem(mask_api_key(key)))
+                btn_rm = PushButton(FluentIcon.DELETE, "Remove", self.tbl_keys)
+                btn_rm.setFixedHeight(28)
+                btn_rm.clicked.connect(lambda _=False, idx=i: self._remove_key(idx))
+                self.tbl_keys.setCellWidget(i, 2, btn_rm)
+        finally:
+            self.tbl_keys.setUpdatesEnabled(True)
 
     def _add_key(self) -> None:
         k = self.ed_new_key.text().strip()
@@ -1290,16 +1302,20 @@ class ProvidersDialog(QDialog):
             "err": QColor("#F87171") if isDarkTheme() else QColor("#B91C1C"),
         }
 
-        self.tbl_health.setRowCount(len(rows))
-        for r, (prov, key_lbl, status_txt, cd_txt, ok_err, tone) in enumerate(rows):
-            self.tbl_health.setRowHeight(r, 34)
-            self.tbl_health.setItem(r, 0, QTableWidgetItem(prov))
-            self.tbl_health.setItem(r, 1, QTableWidgetItem(key_lbl))
-            status_item = QTableWidgetItem(status_txt)
-            status_item.setForeground(tone_colors.get(tone, QColor("#94A3B8")))
-            self.tbl_health.setItem(r, 2, status_item)
-            self.tbl_health.setItem(r, 3, QTableWidgetItem(cd_txt))
-            self.tbl_health.setItem(r, 4, QTableWidgetItem(ok_err))
+        self.tbl_health.setUpdatesEnabled(False)
+        try:
+            self.tbl_health.setRowCount(len(rows))
+            for r, (prov, key_lbl, status_txt, cd_txt, ok_err, tone) in enumerate(rows):
+                self.tbl_health.setRowHeight(r, 34)
+                self.tbl_health.setItem(r, 0, QTableWidgetItem(prov))
+                self.tbl_health.setItem(r, 1, QTableWidgetItem(key_lbl))
+                status_item = QTableWidgetItem(status_txt)
+                status_item.setForeground(tone_colors.get(tone, QColor("#94A3B8")))
+                self.tbl_health.setItem(r, 2, status_item)
+                self.tbl_health.setItem(r, 3, QTableWidgetItem(cd_txt))
+                self.tbl_health.setItem(r, 4, QTableWidgetItem(ok_err))
+        finally:
+            self.tbl_health.setUpdatesEnabled(True)
 
         events = self.key_pool.snapshot_events()
         lines = [f"[{e['time']}] {e['provider']} ({e['key']}): {e['detail']}" for e in reversed(events[-40:])]

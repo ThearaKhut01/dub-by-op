@@ -193,6 +193,7 @@ class _TrackHeaderRail(QWidget):
         super().__init__(parent)
         self.setFixedWidth(LEFT_HEADER_W)
         self.setFixedHeight(CANVAS_TOTAL_H)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -266,6 +267,7 @@ class _TimelineCanvas(QWidget):
 
         self.setFixedHeight(CANVAS_TOTAL_H)
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._update_canvas_width()
 
