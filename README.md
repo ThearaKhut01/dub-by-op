@@ -170,7 +170,7 @@ Works from the project root with the existing Python environment:
 .\.venv\Scripts\python.exe .\scripts\edge_warp_tts.py --check
 ```
 
-Key CLI options: `--voice/-v`, `--rate`, `--pitch`, `--volume`, `--proxy` (default `WARP_PROXY` env or `socks5://127.0.0.1:40000`), `--no-proxy`, `--concurrency` (default 4, bounded 1–8), `--chunk-chars` (default 1200), `--retries` (default 5), `--cache-dir` (default `.tts_cache`), `--no-cache`, `--no-reconnect`, `--max-reconnects` (default 2), `--warp-cli`, `--file`, `--out`, `--list-voices [FILTER]`, `--check` / `--self-test`.
+Key CLI options: `--voice/-v`, `--rate`, `--pitch`, `--volume`, `--proxy` (default `WARP_PROXY` env or `socks5://127.0.0.1:40000`), `--no-proxy`, `--concurrency` (default 12, bounded 1–20), `--chunk-chars` (default 1200), `--retries` (default 5), `--cache-dir` (default `.tts_cache`), `--no-cache`, `--no-reconnect`, `--max-reconnects` (default 2), `--warp-cli`, `--file`, `--out`, `--list-voices [FILTER]`, `--check` / `--self-test`.
 
 Config keys in `settings.json` (same file as the rest of the app):
 
@@ -179,7 +179,7 @@ Config keys in `settings.json` (same file as the rest of the app):
 | `active_tts_engine` | `"edge"` | `"edge"` (existing) or `"edge_warp"` |
 | `tts_warp_proxy` | `""` | Blank = `WARP_PROXY` env or `socks5://127.0.0.1:40000`; non-blank overrides env |
 | `tts_warp_direct` | `false` | `true` = direct mode (no proxy, no reconnect) |
-| `tts_warp_concurrency` | `4` | Parallel chunks, clamped 1–8 |
+| `tts_warp_concurrency` | `12` | Parallel chunks, clamped 1–20 |
 | `tts_warp_chunk_chars` | `1200` | Sentence-aware chunk size, 100–1200 |
 | `tts_warp_cache_dir` | `""` | Blank = `.tts_cache` in the working directory |
 | `tts_warp_use_cache` | `true` | Per-chunk disk cache |
@@ -187,16 +187,19 @@ Config keys in `settings.json` (same file as the rest of the app):
 | `tts_warp_max_reconnects` | `2` | Reconnect cap per run (45s cooldown, serialized with a lock) |
 | `tts_warp_warp_cli` | `""` | Blank = auto-detect `warp-cli` (PATH + default Cloudflare install path) |
 | `tts_warp_rate` / `tts_warp_pitch` / `tts_warp_volume` | `"+0%"` / `"+0Hz"` / `"+0%"` | Prosody passed to Edge TTS (Khmer dubbing keeps the existing `+0/+0Hz/+0` safety) |
+| `tts_warp_egresses` | `""` | Egress pool spec, e.g. `warp-1=socks5://127.0.0.1:40000, chrome-bridge`. Blank = WARP/direct, plus a live `chrome-bridge` automatically |
+| `tts_warp_per_egress_concurrency` | `8` | Parallel requests per egress, clamped 1–12 |
+| `tts_warp_bridge_batch` | `false` | Opt-in WordBoundary batch mode for bridge (per-line parallel requests are faster for short Khmer lines) |
 
 Cache and retry behavior:
 
 - Chunk cache path: `.tts_cache/<sha256(voice|rate|pitch|volume|text)>.mp3` (configurable via `--cache-dir` / `tts_warp_cache_dir`). Writes are atomic (temp file + replace). Reruns reuse cached chunks without creating a proxy connector or making network requests.
-- Retry/backoff: 5 attempts per chunk, exponential base 1.5s capped at 30s, jitter 0.7–1.3; 429 honors `Retry-After`. Retries 403, 429, `ConnectionClosedBeforeAudio` / 1006, `NoAudioReceived`, timeouts, and network errors.
+- Retry/backoff: 1006 close-before-audio drops use up to 12 fast retries at 60ms; transport/proxy failures use a fast 0.25s base delay; other errors use exponential backoff capped at 30s with jitter 0.7–1.3; 429 honors `Retry-After`. Retries 403, 429, `ConnectionClosedBeforeAudio` / 1006, `NoAudioReceived`, timeouts, and network errors.
 - Reconnect recovery: after retries are exhausted on a block-like error in proxy mode, reconnects WARP through `warp-cli` (serialized, ~45s cooldown, max 2 per run), confirms `warp=on` via the trace URL, retries the chunk once, and leaves WARP connected. If `warp-cli` is missing, the error tells you to reconnect Cloudflare One Client manually.
 - Concurrency: one shared `aiohttp_socks.ProxyConnector.from_url(proxy, rdns=True, limit=concurrency*2+4)` per run is passed as `connector=` to `edge_tts.Communicate(..., connect_timeout=15, receive_timeout=90, max_retries=0)`. `proxy=` is never passed together with `connector=`. Direct mode passes neither.
 - Windows console output uses UTF-8; `--file` reads UTF-8 (BOM-safe) text.
 
-> **Note:** Edge TTS uses Microsoft's unofficial consumer Edge "Read Aloud" endpoint through Cloudflare egress: no SLA, ToS risk, endpoint/token can change. Default concurrency stays at 4; do not run the 100-request Khmer stress test unless you intend to.
+> **Note:** Edge TTS uses Microsoft's unofficial consumer Edge "Read Aloud" endpoint through Cloudflare egress: no SLA, ToS risk, endpoint/token can change. Default concurrency is 12 (max 20); do not run the 100-request Khmer stress test unless you intend to.
 
 ### Option B: Run Standalone Local API Server CLI
 ```powershell

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from app.core.config import AppSettings
+from app.engines import edge_bridge
 from app.engines.edge_tts_engine import EdgeTTSEngine
 from app.engines.edge_warp_tts_engine import (
     DEFAULT_CACHE_DIR,
@@ -105,7 +106,19 @@ def _create_edge_warp_engine(
         rate=settings.tts_warp_rate or "+0%",
         pitch=settings.tts_warp_pitch or "+0Hz",
         volume=settings.tts_warp_volume or "+0%",
+        egresses=str(getattr(settings, "tts_warp_egresses", "") or ""),
+        per_egress_concurrency=int(
+            getattr(settings, "tts_warp_per_egress_concurrency", 8) or 8
+        ),
+        bridge_batch=bool(getattr(settings, "tts_warp_bridge_batch", False)),
     )
+    # Start the bridge hub as soon as the WARP engine is constructed so an
+    # already-open bridge Chrome profile can reconnect before the first run.
+    # maybe_autostart is a no-op under pytest unless explicitly enabled.
+    try:
+        edge_bridge.maybe_autostart()
+    except Exception:
+        pass
     return EdgeWarpTTSEngine(
         cache_dir=cache_dir,
         base_speed=settings.tts_base_speed,

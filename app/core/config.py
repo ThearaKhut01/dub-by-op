@@ -261,7 +261,7 @@ class AppSettings:
     # Edge TTS (WARP) options; blank proxy/cache/cli values fall back to env/defaults.
     tts_warp_proxy: str = ""
     tts_warp_direct: bool = False
-    tts_warp_concurrency: int = 4
+    tts_warp_concurrency: int = 12
     tts_warp_chunk_chars: int = 1200
     tts_warp_cache_dir: str = ""
     tts_warp_use_cache: bool = True
@@ -271,6 +271,10 @@ class AppSettings:
     tts_warp_rate: str = "+0%"
     tts_warp_pitch: str = "+0Hz"
     tts_warp_volume: str = "+0%"
+    # Egress pool: e.g. "warp-1=socks5://127.0.0.1:40000, chrome-bridge" (blank = legacy proxy/direct).
+    tts_warp_egresses: str = ""
+    tts_warp_per_egress_concurrency: int = 8
+    tts_warp_bridge_batch: bool = False
     ducking_enabled: bool = True
     ducking_threshold_db: float = -24.0
     ducking_ratio: float = 6.0
@@ -355,6 +359,16 @@ class AppSettings:
             raw = json.loads(path.read_text(encoding="utf-8"))
             known = {f.name for f in cls.__dataclass_fields__.values()}
             filtered = {k: v for k, v in raw.items() if k in known}
+            # Old builds persisted the conservative 4/4 concurrency defaults.
+            # There is no settings UI for these, so upgrade the legacy values.
+            if filtered.get("tts_warp_concurrency") == 4:
+                filtered["tts_warp_concurrency"] = 12
+            if filtered.get("tts_warp_per_egress_concurrency") == 4:
+                filtered["tts_warp_per_egress_concurrency"] = 8
+            # Bridge batching was enabled by default in an earlier build; live
+            # Khmer benchmarks showed per-line requests are much faster.
+            if filtered.get("tts_warp_bridge_batch") is True:
+                filtered["tts_warp_bridge_batch"] = False
             return cls(**filtered)
         except Exception as exc:
             logger.warning("Failed to load settings from %s (%s); using defaults.", path, exc)

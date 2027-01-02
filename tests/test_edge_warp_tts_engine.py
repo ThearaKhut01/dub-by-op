@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import socket
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import pytest
 
 from app.core.config import AppSettings
 from app.core.models import DubSegment
+from app.engines import edge_bridge
 from app.engines import edge_warp_tts_engine as warp
 from app.engines.edge_tts_engine import EdgeTTSEngine
 from app.engines.edge_warp_tts_engine import (
@@ -21,12 +23,14 @@ from app.engines.edge_warp_tts_engine import (
     EdgeWarpProxyError,
     EdgeWarpSynthesisError,
     EdgeWarpTTSEngine,
+    WarpEgressPool,
     check_warp_async,
     compute_chunk_cache_key,
     filter_voices,
     is_block_like,
     is_retryable,
     list_voices_async,
+    parse_egress_specs,
     proxy_port_open,
     require_proxy_port,
     resolve_proxy,
@@ -321,7 +325,7 @@ def test_retry_transient_then_success(monkeypatch, tmp_path):
     audio = asyncio.run(client.synthesize_bytes_async("Retry me."))
     assert audio == _fake_mp3("Retry me.")
     assert attempts == 3
-    assert sleeps == [pytest.approx(1.5), pytest.approx(3.0)]
+    assert sleeps == [pytest.approx(0.06), pytest.approx(0.06)]
     assert client.last_result is not None
     assert client.last_result.retries == 2
 
@@ -338,12 +342,9 @@ def test_block_error_triggers_warp_reconnect_and_one_retry(monkeypatch, tmp_path
     async def _real_sleep(delay):
         await asyncio.sleep(0)
 
-    # Keep real event-loop yields for the fake stream below; retry sleeps become no-ops.
-    original_sleep = asyncio.sleep
-
+    # Retry sleeps are recorded no-ops so the fast 1006 loop runs instantly.
     async def _patched_sleep(delay):
-        if delay in (1.5, 3.0, 6.0, 12.0):
-            sleeps.append(delay)
+        sleeps.append(delay)
 
     monkeypatch.setattr(warp.asyncio, "sleep", _patched_sleep)
     attempts = 0
@@ -353,7 +354,7 @@ def test_block_error_triggers_warp_reconnect_and_one_retry(monkeypatch, tmp_path
         attempts += 1
 
     async def _stream(t, _kwargs):
-        if attempts <= 5:
+        if attempts <= warp.DROP_RETRY_LIMIT:
             raise edge_tts.exceptions.ConnectionClosedBeforeAudio("blocked", close_code=1006)
         yield {"type": "audio", "data": _fake_mp3(t)}
 
@@ -379,12 +380,12 @@ def test_block_error_triggers_warp_reconnect_and_one_retry(monkeypatch, tmp_path
     monkeypatch.setattr(client, "_maybe_reconnect_warp", _fake_maybe_reconnect)
     audio = asyncio.run(client.synthesize_bytes_async("Recover me."))
     assert audio == _fake_mp3("Recover me.")
-    assert attempts == 6  # 5 normal attempts, then 1 retry after reconnect
+    assert attempts == warp.DROP_RETRY_LIMIT + 1  # fast 1006 retries, then retry after reconnect
     assert reconnects == [1]
-    assert sleeps == [pytest.approx(1.5), pytest.approx(3.0), pytest.approx(6.0), pytest.approx(12.0)]
+    assert sleeps == [pytest.approx(warp.DROP_RETRY_DELAY)] * (warp.DROP_RETRY_LIMIT - 1)
     assert client.last_result is not None
     assert client.last_result.reconnects == 1
-    assert client.last_result.retries == 4
+    assert client.last_result.retries == warp.DROP_RETRY_LIMIT - 1
 
 
 def test_missing_warp_cli_gives_clear_error(monkeypatch, tmp_path):
@@ -454,7 +455,7 @@ def test_voice_filter_finds_khmer_voices():
 def test_config_bounds_and_registry_factory(monkeypatch, tmp_path):
     monkeypatch.delenv("WARP_PROXY", raising=False)
     cfg = EdgeWarpConfig(concurrency=99, chunk_chars=9999, max_reconnects=-3, retries=0)
-    assert cfg.concurrency == 8
+    assert cfg.concurrency == 20
     assert cfg.chunk_chars == 1200
     assert cfg.max_reconnects == 0
     assert cfg.retries == 1
@@ -468,7 +469,9 @@ def test_config_bounds_and_registry_factory(monkeypatch, tmp_path):
 
     settings = AppSettings()
     assert settings.active_tts_engine == "edge"
-    assert settings.tts_warp_concurrency == 4
+    assert settings.tts_warp_concurrency == 12
+    assert settings.tts_warp_per_egress_concurrency == 8
+    assert settings.tts_warp_bridge_batch is False
     assert settings.tts_warp_proxy == ""
     assert settings.tts_warp_direct is False
     assert settings.tts_warp_use_cache is True
@@ -478,8 +481,64 @@ def test_config_bounds_and_registry_factory(monkeypatch, tmp_path):
     warp_engine = create_tts_engine("edge_warp", cache_dir=tmp_path / "warp_cache", settings=settings)
     assert isinstance(warp_engine, EdgeWarpTTSEngine)
     assert warp_engine.warp_config.proxy == "socks5://127.0.0.1:40000"
-    assert warp_engine.warp_config.concurrency == 4
+    assert warp_engine.warp_config.concurrency == 12
+    assert warp_engine.warp_config.per_egress_concurrency == 8
     assert warp_engine.warp_config.cache_dir == Path(".tts_cache")
+
+
+def test_auto_egress_adds_bridge_and_skips_dead_warp_proxy(monkeypatch):
+    monkeypatch.setattr(edge_bridge, "bridge_available", lambda: True)
+    monkeypatch.setattr(warp, "proxy_port_open", lambda *a, **k: False)
+    client = EdgeWarpClient(EdgeWarpConfig(proxy="socks5://127.0.0.1:40000"))
+    client.refresh_auto_egress()
+    assert [entry.label for entry in client.entries] == ["chrome-bridge"]
+    assert client.pool_mode is True
+
+    monkeypatch.setattr(warp, "proxy_port_open", lambda *a, **k: True)
+    client._auto_egress_base = None
+    client.refresh_auto_egress()
+    assert [entry.label for entry in client.entries] == ["chrome-bridge", "warp-1"]
+    assert client.pool_mode is True
+
+    monkeypatch.setattr(edge_bridge, "bridge_available", lambda: False)
+    client.refresh_auto_egress()
+    assert [entry.label for entry in client.entries] == ["warp-1"]
+    assert client.pool_mode is False
+
+
+def test_bridge_close_1006_is_fast_service_drop():
+    exc = edge_bridge.ChromeBridgeError("Edge TTS closed before audio (close 1006)")
+    assert warp.is_service_drop(exc) is True
+    assert warp.retry_delay_for(exc, 1) == pytest.approx(warp.DROP_RETRY_DELAY)
+    assert warp.retry_delay_for(edge_bridge.ChromeBridgeError("worker disconnected"), 1) < 0.5
+
+
+def test_pool_single_bridge_failure_does_not_lock_out(monkeypatch):
+    entries = parse_egress_specs("chrome-bridge")
+    pool = WarpEgressPool(entries, per_egress_concurrency=1)
+    first = pool.pick()
+    assert first is not None
+    pool.release(first, ok=False, exc=edge_bridge.ChromeBridgeError("Edge TTS closed before audio (close 1006)"))
+    assert pool.pick() is not None
+
+
+def test_settings_migration_upgrades_legacy_warp_concurrency(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "tts_warp_concurrency": 4,
+                "tts_warp_per_egress_concurrency": 4,
+                "tts_warp_bridge_batch": True,
+                "tts_warp_proxy": "",
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = AppSettings.load(path)
+    assert loaded.tts_warp_concurrency == 12
+    assert loaded.tts_warp_per_egress_concurrency == 8
+    assert loaded.tts_warp_bridge_batch is False
 
 
 def test_warp_dubbing_engine_preflights_proxy_with_clear_message(monkeypatch, tmp_path):
@@ -654,7 +713,7 @@ def test_list_voices_async_uses_filter_and_connector(monkeypatch):
     monkeypatch.setattr(warp.edge_tts, "list_voices", _fake_list_voices)
     voices = asyncio.run(list_voices_async("km-KH", proxy="socks5://127.0.0.1:40000"))
     assert [v["ShortName"] for v in voices] == ["km-KH-PisethNeural", "km-KH-SreymomNeural"]
-    assert calls == [("socks5://127.0.0.1:40000", 4 * 2 + 4)]
+    assert calls == [("socks5://127.0.0.1:40000", 12 * 2 + 4)]
     assert connector.closed is True
 
 

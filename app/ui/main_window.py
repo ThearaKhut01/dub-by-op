@@ -91,6 +91,8 @@ from app.core.models import (
 )
 from app.core.project_store import ProjectStore
 from app.engines.edge_tts_engine import EdgeTTSEngine
+from app.engines import edge_bridge
+from app.engines.edge_warp_tts_engine import egress_reachable as edge_bridge_entry_reachable
 from app.engines.edge_warp_tts_engine import proxy_port_open
 from app.engines.exporter import VideoExporter
 from app.engines.gender import GenderClassifierEngine
@@ -105,6 +107,7 @@ from app.engines.tts_registry import (
     normalize_tts_engine_id,
 )
 from app.ui.dubbing_table import DubbingTableWidget
+from app.ui.edge_bridge_dialog import EdgeBridgeDialog
 from app.ui.model_manager_dialog import (
     ModelDownloadCoordinator,
     ModelManagerDialog,
@@ -773,6 +776,14 @@ class MainWindow(FluentWindow):
         grid.addWidget(self.cmb_tts_engine, 3, 1)
         lay.addLayout(grid)
 
+        self.btn_warp_bridge = PushButton(FluentIcon.GLOBE, "WARP / Chrome Bridge", card)
+        self.btn_warp_bridge.setToolTip(
+            "Bridge hub status, connected Chrome workers (country/IP/served/latency), "
+            "Launch Chrome Bridge, Start/Stop hub, refresh VPN country."
+        )
+        self.btn_warp_bridge.clicked.connect(self._open_edge_bridge_dialog)
+        lay.addWidget(self.btn_warp_bridge)
+
         # Fluent SwitchButtons for boolean pipeline settings
         sw1_row = QHBoxLayout()
         sw1_row.addWidget(BodyLabel("Separate Vocals", card), 1)
@@ -1295,10 +1306,56 @@ class MainWindow(FluentWindow):
         self._refresh_readiness_badges()
         self._log(f"TTS engine selected: {get_tts_engine_spec(engine_id).display_name}")
 
+    def _open_edge_bridge_dialog(self) -> None:
+        dialog = EdgeBridgeDialog(self)
+        try:
+            engine = self.tts_engine
+            client = getattr(engine, "warp_client", None)
+            if client is not None and getattr(client, "pool_mode", False):
+                dialog.txt_pool.setPlainText(
+                    "Configured egresses:\n"
+                    + "\n".join(
+                        f"- {entry.label} ({entry.kind})"
+                        + (
+                            " [reachable]"
+                            if edge_bridge_entry_reachable(entry)
+                            else " [unreachable]"
+                        )
+                        for entry in client.entries
+                    )
+                )
+        except Exception:
+            pass
+        dialog.exec()
+
     def _is_tts_engine_ready(self) -> tuple[bool, str]:
         spec = get_tts_engine_spec(self._tts_engine_id)
         if self._tts_engine_id == "edge_warp":
             config = getattr(self.tts_engine, "warp_config", None)
+            client = getattr(self.tts_engine, "warp_client", None)
+            if client is not None and hasattr(client, "refresh_auto_egress"):
+                try:
+                    client.refresh_auto_egress()
+                except Exception:
+                    pass
+            if client is not None and getattr(client, "pool_mode", False):
+                try:
+                    reachable = client.reachable_egress_count()
+                except Exception:
+                    reachable = 0
+                has_bridge = bool(getattr(client, "has_bridge", False))
+                if reachable <= 0:
+                    hint = (
+                        "Start WARP / Chrome Bridge or open Cloudflare One Client (Local proxy)"
+                        if has_bridge
+                        else "Open Cloudflare One Client (Connected, Local proxy)"
+                    )
+                    return False, hint
+                bridge_state = ""
+                if has_bridge:
+                    bstat = edge_bridge.bridge_status()
+                    bridge_state = f", bridge workers={bstat.get('worker_count', 0)}"
+                return True, f"{spec.display_name} (pool: {reachable} egress{bridge_state})"
             if config is not None and not config.direct:
                 if not proxy_port_open(config.proxy, timeout=0.4):
                     return False, "Open Cloudflare One Client (Connected, Local proxy)"
