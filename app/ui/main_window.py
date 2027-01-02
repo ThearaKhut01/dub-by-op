@@ -349,6 +349,7 @@ class MainWindow(FluentWindow):
         self._tray_hint_shown: bool = False
         self._tray_icon: Optional[QSystemTrayIcon] = None
         self._tray_menu: Optional[QMenu] = None
+        self._initial_centered: bool = False
 
         # Audio preview player for single TTS clips
         self._media_devices = QMediaDevices(self)
@@ -369,6 +370,7 @@ class MainWindow(FluentWindow):
         self.navigationInterface.setExpandWidth(200)
         self.navigationInterface.setCollapsible(True)
         self._build_ui()
+        self._center_and_fit_to_screen()
         self._refresh_preset_dropdowns()
         self._refresh_readiness_badges()
         self._restore_last_project_from_sqlite()
@@ -3377,6 +3379,37 @@ class MainWindow(FluentWindow):
             self.studio_interface.updateGeometry()
         self.update()
         self.repaint()
+
+    def _center_and_fit_to_screen(self) -> None:
+        """Fit initial window size inside the primary monitor's available area (DPI-safe) and center it."""
+        screen = QApplication.primaryScreen() or self.screen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        if avail.width() <= 0 or avail.height() <= 0:
+            return
+
+        # Ensure minimum size never exceeds small/high-DPI laptop screens (e.g. 1920x1080 @ 150% = 1280x680)
+        min_w = min(1024, max(800, avail.width() - 40))
+        min_h = min(680, max(540, avail.height() - 40))
+        self.setMinimumSize(min_w, min_h)
+
+        target_w = min(1520, max(min_w, int(avail.width() * 0.90)))
+        target_h = min(940, max(min_h, int(avail.height() * 0.90)))
+        target_w = min(target_w, avail.width())
+        target_h = min(target_h, avail.height())
+
+        x = avail.x() + max(0, (avail.width() - target_w) // 2)
+        y = avail.y() + max(0, (avail.height() - target_h) // 2)
+        self.resize(target_w, target_h)
+        self.move(x, y)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._initial_centered:
+            self._initial_centered = True
+            self._center_and_fit_to_screen()
+            QTimer.singleShot(0, self._center_and_fit_to_screen)
 
     def resizeEvent(self, e) -> None:
         if self.width() < 300 or self.height() < 200:
