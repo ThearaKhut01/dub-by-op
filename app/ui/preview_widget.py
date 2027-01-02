@@ -20,7 +20,7 @@ from PySide6.QtGui import (
     QPixmap,
     QTransform,
 )
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsBlurEffect,
@@ -419,6 +419,7 @@ class VideoPreviewCanvas(QWidget):
 
     layerRectChanged = Signal(str, object)  # (layer_id, NormalizedRect)
     timeScrubbed = Signal(float)
+    playbackStarted = Signal()
 
     def __init__(self, title: str, interactive: bool = True, empty_hint: str = "Import a video to begin", parent=None) -> None:
         super().__init__(parent)
@@ -445,7 +446,11 @@ class VideoPreviewCanvas(QWidget):
 
         # Native Qt6 real-time video + audio playback (full 30/60 FPS via QVideoSink)
         self._dragging_slider = False
-        self._media_audio = QAudioOutput(self)
+        self._user_muted = False
+        self._media_devices = QMediaDevices(self)
+        self._media_audio = QAudioOutput(QMediaDevices.defaultAudioOutput(), self)
+        self._media_audio.setVolume(0.95)
+        self._media_devices.audioOutputsChanged.connect(self._sync_default_audio_output)
         self._video_sink = QVideoSink(self)
         self._media_player = QMediaPlayer(self)
         self._media_player.setAudioOutput(self._media_audio)
@@ -508,6 +513,11 @@ class VideoPreviewCanvas(QWidget):
         self.btn_play.setToolTip("Play / Pause")
         self.btn_play.installEventFilter(ToolTipFilter(self.btn_play, 300, ToolTipPosition.TOP))
 
+        self.btn_mute = ToolButton(FluentIcon.VOLUME, self)
+        self.btn_mute.setFixedSize(32, 30)
+        self.btn_mute.setToolTip("Mute / Unmute Preview Audio")
+        self.btn_mute.installEventFilter(ToolTipFilter(self.btn_mute, 300, ToolTipPosition.TOP))
+
         self.btn_step_back = PushButton("-1s", self)
         self.btn_step_back.setFixedSize(56, 30)
         self.btn_step_back.setToolTip("Step backward 1 second")
@@ -525,6 +535,7 @@ class VideoPreviewCanvas(QWidget):
         self.lbl_time.setMinimumWidth(84)
 
         scrub.addWidget(self.btn_play)
+        scrub.addWidget(self.btn_mute)
         scrub.addWidget(self.btn_step_back)
         scrub.addWidget(self.slider, 1)
         scrub.addWidget(self.btn_step_fwd)
@@ -532,6 +543,7 @@ class VideoPreviewCanvas(QWidget):
         root.addLayout(scrub)
 
         self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_mute.clicked.connect(self.toggle_mute)
         self.slider.sliderPressed.connect(self._on_slider_pressed)
         self.slider.sliderReleased.connect(self._on_slider_released)
         self.slider.clicked.connect(self._on_slider_clicked)
@@ -540,14 +552,35 @@ class VideoPreviewCanvas(QWidget):
 
         self.apply_design(self._design)
 
+    def _sync_default_audio_output(self) -> None:
+        """Keep QAudioOutput routed to the active Windows default audio device (handles Bluetooth reconnects)."""
+        default_dev = QMediaDevices.defaultAudioOutput()
+        if not default_dev.isNull() and self._media_audio.device().id() != default_dev.id():
+            self._media_audio.setDevice(default_dev)
+
+    def _ensure_audio_ready(self, muted: bool = False) -> None:
+        self._sync_default_audio_output()
+        if self._media_audio.volume() <= 0.01:
+            self._media_audio.setVolume(0.95)
+        self._media_audio.setMuted(bool(muted))
+        if self._media_player.audioTracks() and self._media_player.activeAudioTrack() < 0:
+            self._media_player.setActiveAudioTrack(0)
+
+    def toggle_mute(self) -> None:
+        self._user_muted = not self._user_muted
+        self._media_audio.setMuted(self._user_muted)
+        self.btn_mute.setIcon(FluentIcon.MUTE if self._user_muted else FluentIcon.VOLUME)
+
     def load_video(self, video_path: str, width: int, height: int, duration: float) -> None:
         self.stop_playback()
         self._video_path = video_path
         self._src_w = max(2, width)
         self._src_h = max(2, height)
         self._duration = max(0.0, duration)
+        self._sync_default_audio_output()
         self._media_player.setSource(QUrl.fromLocalFile(str(Path(video_path).resolve())))
-        self._media_audio.setVolume(0.9)
+        self._media_audio.setVolume(0.95)
+        self._media_audio.setMuted(self._user_muted)
         self.seek_to(0.0)
         self.apply_design(self._design)
 
@@ -570,6 +603,8 @@ class VideoPreviewCanvas(QWidget):
         if self._playing:
             self.stop_playback()
         else:
+            self.playbackStarted.emit()
+            self._ensure_audio_ready(muted=self._user_muted)
             self._playing = True
             self.btn_play.setIcon(FluentIcon.PAUSE)
             if self._current_ts >= max(0.0, self._duration - 0.1):
@@ -585,7 +620,7 @@ class VideoPreviewCanvas(QWidget):
         self._last_frame_ts = 0.0
         if hasattr(self, "btn_play"):
             self.btn_play.setIcon(FluentIcon.PLAY)
-        self._media_audio.setMuted(False)
+        self._media_audio.setMuted(self._user_muted)
         self._media_player.pause()
         if was_playing and self._current_pixmap is not None:
             self._refresh_background_and_video()
@@ -606,9 +641,9 @@ class VideoPreviewCanvas(QWidget):
     def play_from(self, timestamp_s: float, muted: bool = False) -> None:
         if not self._video_path or self._duration <= 0:
             return
+        self._ensure_audio_ready(muted=bool(muted or self._user_muted))
         self._playing = True
         self.btn_play.setIcon(FluentIcon.PAUSE)
-        self._media_audio.setMuted(bool(muted))
         ts = max(0.0, min(self._duration, float(timestamp_s)))
         self._current_ts = ts
         self._media_player.setPosition(int(ts * 1000))
@@ -617,6 +652,7 @@ class VideoPreviewCanvas(QWidget):
     def _on_playback_state_changed(self, state) -> None:
         if state == QMediaPlayer.PlaybackState.StoppedState and self._playing:
             self._playing = False
+            self._media_audio.setMuted(self._user_muted)
             self.btn_play.setIcon(FluentIcon.PLAY)
 
     def _on_video_frame(self, frame: QVideoFrame) -> None:

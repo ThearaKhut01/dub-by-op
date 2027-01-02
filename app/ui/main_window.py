@@ -14,7 +14,7 @@ from typing import Callable, List, Optional
 
 from PySide6.QtCore import QEvent, QRectF, QThread, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QPainter, QPalette
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -351,7 +351,10 @@ class MainWindow(FluentWindow):
         self._tray_menu: Optional[QMenu] = None
 
         # Audio preview player for single TTS clips
-        self._audio_out = QAudioOutput(self)
+        self._media_devices = QMediaDevices(self)
+        self._audio_out = QAudioOutput(QMediaDevices.defaultAudioOutput(), self)
+        self._audio_out.setVolume(0.95)
+        self._media_devices.audioOutputsChanged.connect(self._sync_default_audio_output)
         self._audio_player = QMediaPlayer(self)
         self._audio_player.setAudioOutput(self._audio_out)
 
@@ -431,6 +434,8 @@ class MainWindow(FluentWindow):
         self.preview_original.layerRectChanged.connect(self._on_canvas_layer_rect_changed)
         self.preview_original.timeScrubbed.connect(self._sync_preview_time)
         self.preview_design.timeScrubbed.connect(self._sync_dubbed_preview_time)
+        self.preview_original.playbackStarted.connect(self._on_original_preview_started)
+        self.preview_design.playbackStarted.connect(self._on_dubbed_preview_started)
 
         card_orig = self._wrap_card(self.preview_original)
         card_dub = self._wrap_card(self.preview_design)
@@ -1610,6 +1615,23 @@ class MainWindow(FluentWindow):
         self.dubbing_table.refresh_row_time(row)
         self._auto_save_project()
 
+    def _sync_default_audio_output(self) -> None:
+        default_dev = QMediaDevices.defaultAudioOutput()
+        if not default_dev.isNull() and self._audio_out.device().id() != default_dev.id():
+            self._audio_out.setDevice(default_dev)
+
+    def _on_original_preview_started(self) -> None:
+        self.preview_design.stop_playback()
+        if hasattr(self, "timeline") and self.timeline._live_mix_playing:
+            self.timeline.stop_live_mix()
+        self._audio_player.stop()
+
+    def _on_dubbed_preview_started(self) -> None:
+        self.preview_original.stop_playback()
+        if hasattr(self, "timeline") and self.timeline._live_mix_playing:
+            self.timeline.stop_live_mix()
+        self._audio_player.stop()
+
     def _on_timeline_live_mix_state(self, playing: bool, start_ts: float) -> None:
         if playing:
             self.preview_design.stop_playback()
@@ -2757,8 +2779,10 @@ class MainWindow(FluentWindow):
         if 0 <= row < len(self.project.segments):
             path = self.project.segments[row].audio_path
             if path and Path(path).exists():
-                self._audio_player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
+                self._sync_default_audio_output()
+                self._audio_out.setMuted(False)
                 self._audio_out.setVolume(0.95)
+                self._audio_player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
                 self._audio_player.play()
 
     def _run_export_video(self) -> None:

@@ -24,7 +24,7 @@ from PySide6.QtGui import (
     QPolygonF,
     QWheelEvent,
 )
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -755,8 +755,10 @@ class ModernTimelineWidget(SimpleCardWidget):
         self._collapsed: bool = False
 
         # Dedicated media player for real-time pre-export mixed audio playback
-        self._mix_audio_out = QAudioOutput(self)
+        self._media_devices = QMediaDevices(self)
+        self._mix_audio_out = QAudioOutput(QMediaDevices.defaultAudioOutput(), self)
         self._mix_audio_out.setVolume(0.95)
+        self._media_devices.audioOutputsChanged.connect(self._sync_default_audio_output)
         self._mix_player = QMediaPlayer(self)
         self._mix_player.setAudioOutput(self._mix_audio_out)
         self._mix_player.positionChanged.connect(self._on_mix_position_changed)
@@ -966,6 +968,11 @@ class ModernTimelineWidget(SimpleCardWidget):
         if isinstance(peaks, np.ndarray):
             self.canvas.set_waveform(peaks)
 
+    def _sync_default_audio_output(self) -> None:
+        default_dev = QMediaDevices.defaultAudioOutput()
+        if not default_dev.isNull() and self._mix_audio_out.device().id() != default_dev.id():
+            self._mix_audio_out.setDevice(default_dev)
+
     def toggle_live_mix(self) -> None:
         if self._live_mix_playing:
             self.stop_live_mix()
@@ -973,6 +980,9 @@ class ModernTimelineWidget(SimpleCardWidget):
         if self._duration <= 0 and not self._segments:
             return
         try:
+            self._sync_default_audio_output()
+            self._mix_audio_out.setMuted(False)
+            self._mix_audio_out.setVolume(0.95)
             if self._mix_dirty or not self._mix_wav_path.exists():
                 self._mix_player.setSource(QUrl())
                 build_live_mix_preview_wav(
