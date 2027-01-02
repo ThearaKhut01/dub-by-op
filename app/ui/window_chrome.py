@@ -245,8 +245,15 @@ def get_preferred_khmer_font() -> str:
 
 
 def get_available_caption_fonts() -> List[str]:
-    """Return ordered Khmer-ready caption font choices for the Design Studio dropdown."""
-    ordered = list(_BUNDLED_KHMER_FONTS)
+    """Return ordered Khmer-ready base font families that resolve 1:1 in both Qt preview and FFmpeg/libass."""
+    subweight_suffixes = (" thin", " extralight", " light", " medium", " semibold", " extrabold", " black")
+    ordered: List[str] = []
+    for fam in _BUNDLED_KHMER_FONTS:
+        low = fam.lower()
+        if any(low.endswith(s) for s in subweight_suffixes):
+            continue
+        if fam not in ordered:
+            ordered.append(fam)
     for fallback in ("Noto Sans Khmer", "Kantumruy Pro", "Battambang", "Leelawadee UI", "Khmer UI", "Arial"):
         if fallback not in ordered:
             ordered.append(fallback)

@@ -47,6 +47,7 @@ from qfluentwidgets import (
 
 from app.core.media_utils import extract_video_frame_rgb
 from app.core.models import CANVAS_PRESETS, DesignConfig, NormalizedRect
+from app.engines.exporter import chunk_caption_cues, wrap_caption_cue_to_width
 
 HANDLE_SIZE = 14.0
 
@@ -445,6 +446,7 @@ class VideoPreviewCanvas(QWidget):
         self._sponsor_path_loaded: str = ""
         self._design = DesignConfig()
         self._sample_caption = "សួស្តី! Dub by OP Studio Preview"
+        self._sample_caption_span: Optional[tuple[float, float]] = None
 
         # Native Qt6 real-time video + audio playback (full 30/60 FPS via QVideoSink)
         self._dragging_slider = False
@@ -704,8 +706,17 @@ class VideoPreviewCanvas(QWidget):
         ts = (value / 1000.0) * self._duration
         self.seek_to(ts)
 
-    def set_sample_caption(self, text: str) -> None:
+    def set_sample_caption(
+        self,
+        text: str,
+        seg_start: Optional[float] = None,
+        seg_end: Optional[float] = None,
+    ) -> None:
         self._sample_caption = text or "សួស្តី! Dub by OP Studio Preview"
+        if seg_start is not None and seg_end is not None and seg_end > seg_start:
+            self._sample_caption_span = (float(seg_start), float(seg_end))
+        else:
+            self._sample_caption_span = None
         self._refresh_overlays()
 
     def seek_relative(self, delta_s: float) -> None:
@@ -871,15 +882,27 @@ class VideoPreviewCanvas(QWidget):
         txt_item.set_visual_blur(txt.blur)
         txt_item.set_text_style(txt.text, txt.font_family, txt.font_size, txt.color_hex, txt.outline_color_hex)
 
-        # Animated Khmer Captions preview
+        # Animated Khmer Captions preview (applies the same Words-per-cue split & box wrap as export)
         cap = self._design.captions
         cap_item = self.layers["captions"]
         cap_item.setVisible(cap.enabled)
         cap_item.set_normalized_rect(cap.rect)
         cap_item.setOpacity(max(0.0, min(1.0, cap.opacity)))
         accent_color = cap.highlight_color_hex if cap.style in ("Beast", "Neon", "One Word") else cap.primary_color_hex
+        cues = chunk_caption_cues(self._sample_caption, words_per_cue=cap.words_per_cue)
+        preview_cue = self._sample_caption
+        if cues:
+            if self._sample_caption_span is not None:
+                s0, s1 = self._sample_caption_span
+                frac = max(0.0, min(0.9999, (self._current_ts - s0) / max(0.05, s1 - s0)))
+                preview_cue = cues[min(len(cues) - 1, int(frac * len(cues)))]
+            else:
+                preview_cue = cues[0]
+        _, _, box_w_px, _ = cap.rect.to_pixels(int(self._canvas_w), int(self._canvas_h))
+        safe_box_w = max(140, min(box_w_px, int(self._canvas_w) - 48))
+        preview_cue = wrap_caption_cue_to_width(preview_cue, safe_box_w, cap.font_size)
         cap_item.set_text_style(
-            self._sample_caption,
+            preview_cue,
             cap.font_family or "Leelawadee UI",
             cap.font_size,
             accent_color,

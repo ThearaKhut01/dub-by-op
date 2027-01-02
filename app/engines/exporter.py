@@ -24,12 +24,33 @@ logger = logging.getLogger("dub_by_op.exporter")
 
 KHMER_COENG = "\u17D2"
 KHMER_RANGE_RE = re.compile(r"[\u1780-\u17FF]")
-# Khmer dependent signs/vowels/marks that attach to the preceding consonant cluster
+# Khmer dependent vowels, register shifters, signs, and diacritics that attach to their base consonant
 KHMER_COMBINING_RE = re.compile(r"[\u17B6-\u17D1\u17D3\u17DD\u200B\u200C\u200D]")
-# Match one full Khmer grapheme cluster: base char + optional (coeng + subscript consonant)* + optional dependent vowels/marks
+# Atomic Khmer grapheme cluster: base consonant/indep-vowel + optional shifter (៉/៊)
+# + optional (coeng + subscript consonant + optional shifter)* + dependent vowels + signs/diacritics
 KHMER_CLUSTER_RE = re.compile(
-    r"[\u1780-\u17B3](?:\u17D2[\u1780-\u17B3])*[\u17B6-\u17D1\u17D3\u17DD]*|[^\s]"
+    r"[\u1780-\u17B3][\u17C9\u17CA]?(?:\u17D2[\u1780-\u17B3][\u17C9\u17CA]?)*[\u17B6-\u17D1\u17D3\u17DD]*|[^\s]"
 )
+KHMER_VOWEL_RE = re.compile(r"[\u17A3-\u17B3\u17B6-\u17C5]")
+KHMER_PUNCT_CHARS = set("។៕៖ៗ?!,.;:…")
+KHMER_CLAUSE_BREAK_PUNCT = set("។៕៖?!,")
+KHMER_NASALS = set("ងញណនម")
+
+_KHMERNLTK_TOKENIZE = None
+_KHMERNLTK_CHECKED = False
+
+
+def _get_optional_khmernltk():
+    global _KHMERNLTK_TOKENIZE, _KHMERNLTK_CHECKED
+    if not _KHMERNLTK_CHECKED:
+        _KHMERNLTK_CHECKED = True
+        try:
+            from khmernltk import word_tokenize as _wt  # type: ignore
+
+            _KHMERNLTK_TOKENIZE = _wt
+        except Exception:
+            _KHMERNLTK_TOKENIZE = None
+    return _KHMERNLTK_TOKENIZE
 
 
 def is_khmer_text(text: str) -> bool:
@@ -37,54 +58,296 @@ def is_khmer_text(text: str) -> bool:
 
 
 def split_khmer_graphemes(text: str) -> List[str]:
-    """Split text into atomic grapheme clusters so Khmer coeng subscripts (U+17D2) are never broken."""
+    """Split text into atomic grapheme clusters so Khmer coeng subscripts (U+17D2), dependent vowels,
+    register shifters, and diacritics always stay attached to their base consonant."""
     return KHMER_CLUSTER_RE.findall(text or "")
 
 
+def split_khmer_syllables(token: str) -> List[str]:
+    """Segment a Khmer token into complete orthographic syllables/words without ever splitting inside
+    a grapheme cluster, subscript (coeng), dependent vowel, diacritic, or CVC coda consonant.
+
+    Example: 'ខ្ញុំចង់ទៅដែរតើបង។' -> ['ខ្ញុំ', 'ចង់', 'ទៅ', 'ដែរ', 'តើ', 'បង។']
+    """
+    raw = (token or "").strip()
+    if not raw:
+        return []
+    if not is_khmer_text(raw):
+        return [raw]
+
+    # Prefer khmernltk word segmentation when available, validating no grapheme/coeng breaks
+    wt = _get_optional_khmernltk()
+    if wt is not None:
+        try:
+            parts = [p for p in wt(raw, return_tokens=True) if p and not p.isspace()]
+            if parts and "".join(parts) == raw and all(
+                not p.startswith(KHMER_COENG) and not p.endswith(KHMER_COENG) for p in parts
+            ):
+                # Re-attach any standalone punctuation to the preceding word
+                merged: List[str] = []
+                for p in parts:
+                    if merged and all(ch in KHMER_PUNCT_CHARS for ch in p):
+                        merged[-1] += p
+                    else:
+                        merged.append(p)
+                return merged
+        except Exception:
+            pass
+
+    clusters = split_khmer_graphemes(raw)
+    if not clusters:
+        return []
+    n = len(clusters)
+
+    def _is_kh_cons_base(c: str) -> bool:
+        return bool(c) and "\u1780" <= c[0] <= "\u17A2"
+
+    def _has_vowel(c: str) -> bool:
+        return bool(KHMER_VOWEL_RE.search(c))
+
+    def _has_sub(c: str) -> bool:
+        return KHMER_COENG in c
+
+    def _has_samyok(c: str) -> bool:
+        return "\u17D0" in c
+
+    def _is_final_mark_coda(c: str) -> bool:
+        # Single consonant + bantoc (់) / robat (៌) / toandakhiat (៍) with no vowel or subscript -> always coda
+        return (
+            _is_kh_cons_base(c)
+            and not _has_vowel(c)
+            and not _has_sub(c)
+            and any(m in c for m in ("\u17CB", "\u17CC", "\u17CD"))
+        )
+
+    def _is_bare_cons(c: str) -> bool:
+        return len(c) == 1 and "\u1780" <= c <= "\u17A2"
+
+    def _is_closed_onset(c: str) -> bool:
+        # Clusters ending in visarga (ះ), yuukaleapintu (ៈ), ahsda (៏), ៅ, ៃ, or non-ាំ nikahit (ុំ/ឹំ) close the syllable
+        if any(m in c for m in ("\u17C7", "\u17C8", "\u17CF", "\u17C5", "\u17C3")):
+            return True
+        if "\u17C6" in c and "\u17B6" not in c:
+            return True
+        return False
+
+    def _is_bvn_prefix(prev_c: str, next_c: str) -> bool:
+        # Khmer causative bVN- prefix (បញ្ជា, បណ្តេញ, បង្ហាញ, បន្តិច, បន្ថែម, បញ្ចប់...)
+        return prev_c == "ប" and bool(next_c) and next_c[0] in KHMER_NASALS and _has_sub(next_c)
+
+    def _starts_robos(idx: int) -> bool:
+        # High-frequency 2-syllable preposition 'របស់' (រ + ប + ស់)
+        return idx + 2 < n and clusters[idx] == "រ" and clusters[idx + 1] == "ប" and clusters[idx + 2] == "ស់"
+
+    syllables: List[str] = []
+    i = 0
+    while i < n:
+        cur = clusters[i]
+        if cur in KHMER_PUNCT_CHARS:
+            if syllables:
+                syllables[-1] += cur
+            else:
+                syllables.append(cur)
+            i += 1
+            continue
+
+        if not (cur and "\u1780" <= cur[0] <= "\u17B3"):
+            syllables.append(cur)
+            i += 1
+            continue
+
+        if _starts_robos(i):
+            cur = "របស់"
+            i += 3
+            while i < n and clusters[i] in KHMER_PUNCT_CHARS:
+                cur += clusters[i]
+                i += 1
+            syllables.append(cur)
+            continue
+
+        if i + 1 < n and _is_bvn_prefix(cur, clusters[i + 1]):
+            cur = cur + clusters[i + 1]
+            i += 1
+
+        if i + 1 < n:
+            nxt = clusters[i + 1]
+            if _is_final_mark_coda(nxt) and not _is_closed_onset(cur):
+                cur += nxt
+                i += 2
+            elif _has_samyok(cur) and _is_kh_cons_base(nxt) and not _has_vowel(nxt):
+                cur += nxt
+                i += 2
+            elif _is_bare_cons(nxt) and not _is_closed_onset(cur) and not _starts_robos(i + 1):
+                if "\u17C6" in cur and nxt != "ង":
+                    i += 1
+                else:
+                    # Count consecutive bare consonants starting at i + 1 (stopping before 'របស់')
+                    j = i + 1
+                    while j < n and _is_bare_cons(clusters[j]) and not _starts_robos(j):
+                        j += 1
+                    run_len = j - (i + 1)
+                    after = clusters[j] if j < n else ""
+                    eff_len = run_len
+                    if after and (
+                        _is_final_mark_coda(after)
+                        or _is_bvn_prefix(clusters[j - 1], after)
+                    ):
+                        eff_len = max(0, run_len - 1)
+
+                    if not _has_vowel(cur):
+                        take_coda = eff_len >= 1
+                    else:
+                        take_coda = (eff_len % 2 == 1)
+
+                    if take_coda:
+                        cur += nxt
+                        i += 2
+                    else:
+                        i += 1
+            else:
+                i += 1
+        else:
+            i += 1
+
+        while i < n and clusters[i] in KHMER_PUNCT_CHARS:
+            cur += clusters[i]
+            i += 1
+        syllables.append(cur)
+
+    return syllables
+
+
 def chunk_caption_cues(text: str, words_per_cue: int = 4) -> List[str]:
-    """Rule §3.6: Split caption lines cleanly on balanced grapheme clusters with ZERO 1-letter orphans (like 'យ' or 'ទ')."""
+    """Rule §3.6: Split caption lines on real word/syllable boundaries with ZERO mid-syllable splits
+    (e.g. 'ដែរ' is never broken into 'ដែ' + 'រ') and ZERO 1-letter orphans.
+
+    Strategy:
+    1. Split on explicit spaces and zero-width spaces (\\u200B).
+    2. For Khmer tokens, segment into complete orthographic syllables/words (keeping dependent vowels,
+       coeng subscripts, diacritics, and CVC coda consonants intact) and attach punctuation to its word.
+    3. Group syllables/words into cues of `words_per_cue` while preferring clause breaks after
+       Khmer/sentence punctuation (។, ៕, ៖, ?, !, ,).
+    """
     raw = re.sub(r"\s+", " ", (text or "").strip())
     if not raw:
         return []
 
     wpc = max(1, int(words_per_cue))
-
-    # Case 1: Space-delimited languages (or Khmer already segmented with spaces / ZWSP)
     spaced_tokens = [t for t in re.split(r"[\s\u200B]+", raw) if t]
-    if len(spaced_tokens) > 1:
-        chunks = _group_tokens_no_orphan(spaced_tokens, wpc)
-        return chunks
 
-    # Case 2: Continuous Khmer (no spaces) -> split into balanced grapheme-cluster units (approx 4–6 clusters per word)
     if is_khmer_text(raw):
-        clusters = split_khmer_graphemes(raw)
-        if len(clusters) <= 6:
-            return [raw]
-        # Target ~4 clusters per logical word
-        target_clusters = max(4, wpc * 4)
-        n_chunks = max(1, int(round(len(clusters) / float(target_clusters))))
-        if n_chunks == 1:
+        # Build syllable/word units as (text, had_leading_space_before_this_unit)
+        units: List[Tuple[str, bool]] = []
+        for tok_idx, tok in enumerate(spaced_tokens):
+            sub_units = split_khmer_syllables(tok) if is_khmer_text(tok) else [tok]
+            for sub_idx, sw in enumerate(sub_units):
+                units.append((sw, tok_idx > 0 and sub_idx == 0))
+
+        if len(units) <= wpc:
             return [raw]
 
-        # Evenly balance cluster counts across chunks so NO chunk has a 1-letter orphan
-        base_size = len(clusters) // n_chunks
-        rem = len(clusters) % n_chunks
-        result: List[str] = []
-        idx = 0
-        for c_idx in range(n_chunks):
-            size = base_size + (1 if c_idx < rem else 0)
-            piece = "".join(clusters[idx : idx + size])
-            idx += size
-            if piece:
-                result.append(piece)
+        def _join_units(group: List[Tuple[str, bool]]) -> str:
+            out: List[str] = []
+            for gi, (u_txt, lead_sp) in enumerate(group):
+                if gi > 0 and lead_sp:
+                    out.append(" ")
+                out.append(u_txt)
+            return "".join(out).strip()
 
-        # Guard against any 1-cluster trailing orphan
-        if len(result) >= 2 and len(split_khmer_graphemes(result[-1])) <= 1:
-            result[-2] = result[-2] + result[-1]
-            result.pop()
-        return result
+        grouped: List[List[Tuple[str, bool]]] = []
+        cur_group: List[Tuple[str, bool]] = []
+        for unit in units:
+            cur_group.append(unit)
+            ends_clause = bool(unit[0]) and unit[0][-1] in KHMER_CLAUSE_BREAK_PUNCT
+            if len(cur_group) >= wpc or (ends_clause and len(cur_group) >= max(2, wpc - 1)):
+                grouped.append(cur_group)
+                cur_group = []
+        if cur_group:
+            grouped.append(cur_group)
+
+        # Merge trailing 1-cluster orphan cleanly into previous cue
+        if len(grouped) >= 2:
+            tail_txt = _join_units(grouped[-1])
+            if len(split_khmer_graphemes(tail_txt)) <= 1:
+                grouped[-2].extend(grouped[-1])
+                grouped.pop()
+        return [_join_units(g) for g in grouped if _join_units(g)]
+
+    if len(spaced_tokens) > 1:
+        return _group_tokens_no_orphan(spaced_tokens, wpc)
 
     return [raw]
+
+
+def _estimate_line_width_px(line: str, preview_font_px: int) -> float:
+    """Conservative pixel-width estimate at Qt/calibrated ASS size so cues never overflow the video frame."""
+    if not line:
+        return 0.0
+    total = 0.0
+    for cluster in split_khmer_graphemes(line):
+        if is_khmer_text(cluster):
+            total += preview_font_px * 0.80
+        else:
+            total += preview_font_px * 0.58
+    total += line.count(" ") * preview_font_px * 0.30
+    return total
+
+
+def wrap_caption_cue_to_width(cue_text: str, max_width_px: int, preview_font_px: int) -> str:
+    """Insert explicit line breaks (`\\n`) if a cue exceeds the caption box width, never breaking
+    inside a Khmer syllable, grapheme cluster, or coeng subscript."""
+    text = (cue_text or "").strip()
+    if not text or max_width_px <= 0:
+        return text
+    if _estimate_line_width_px(text, preview_font_px) <= max_width_px:
+        return text
+
+    # Prefer wrapping at existing spaces first
+    words = [w for w in text.split(" ") if w]
+    if len(words) > 1:
+        lines: List[str] = []
+        cur = words[0]
+        for w in words[1:]:
+            cand = f"{cur} {w}"
+            if _estimate_line_width_px(cand, preview_font_px) <= max_width_px:
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = w
+        lines.append(cur)
+        final_lines: List[str] = []
+        for ln in lines:
+            if _estimate_line_width_px(ln, preview_font_px) > max_width_px:
+                final_lines.extend(_wrap_single_token_balanced(ln, max_width_px, preview_font_px))
+            else:
+                final_lines.append(ln)
+        return "\n".join(final_lines)
+
+    return "\n".join(_wrap_single_token_balanced(text, max_width_px, preview_font_px))
+
+
+def _wrap_single_token_balanced(token: str, max_width_px: int, preview_font_px: int) -> List[str]:
+    """Wrap a long space-less Khmer token strictly on syllable boundaries (never mid-syllable)."""
+    units = split_khmer_syllables(token) if is_khmer_text(token) else split_khmer_graphemes(token)
+    if len(units) <= 1:
+        return [token]
+
+    lines: List[str] = []
+    cur = units[0]
+    for unit in units[1:]:
+        cand = cur + unit
+        if _estimate_line_width_px(cand, preview_font_px) <= max_width_px:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = unit
+    lines.append(cur)
+
+    # Guard against a 1-cluster trailing orphan line
+    if len(lines) >= 2 and len(split_khmer_graphemes(lines[-1])) <= 1:
+        lines[-2] = lines[-2] + lines[-1]
+        lines.pop()
+    return lines
 
 
 def _group_tokens_no_orphan(tokens: List[str], words_per_cue: int) -> List[str]:
@@ -108,22 +371,24 @@ def calibrate_ass_fontsize(preview_font_px: int, font_family: str) -> int:
     """Calibrate libass ASS Fontsize to match Qt QFont.setPixelSize() visually pixel-for-pixel.
 
     Qt's setPixelSize() scales the em-square (UPM), whereas libass/VSFilter scales Fontsize
-    by (usWinAscent + usWinDescent). Khmer TTF fonts have tall stacked coeng/vowel metrics,
-    so each family needs its measured metric ratio to match the Studio preview 1:1.
+    by (usWinAscent + usWinDescent). Ratios below are directly measured Qt vs FFmpeg/libass
+    glyph bounding boxes on Windows.
     """
     fam = (font_family or "").strip().lower()
     if "noto sans khmer" in fam or ("noto" in fam and "khmer" in fam):
-        factor = 1.90
+        factor = 1.92
     elif "battambang" in fam:
-        factor = 1.58
+        factor = 1.60
     elif "kantumruy" in fam:
-        factor = 1.53
+        factor = 1.52
     elif "leelawadee" in fam:
-        factor = 1.33
+        factor = 1.32
+    elif "khmer ui" in fam:
+        factor = 1.12
     elif fam == "arial":
         factor = 1.12
     elif any(k in fam for k in ("khmer", "hanuman", "siemreap", "moul", "bokor", "daunpenh", "preahvihear", "suwannaphum")):
-        factor = 1.45
+        factor = 1.25
     else:
         factor = 1.0
     return max(12, int(round(float(preview_font_px) * factor)))
@@ -186,15 +451,29 @@ def _build_style_animation_events(
         return [(start, end, f"{{{pos}\\fscx85\\fscy85\\t(0,120,\\fscx108\\fscy108)\\t(120,220,\\fscx100\\fscy100)}}{safe}")]
 
     if style == "Karaoke":
-        # Progressive karaoke highlight using \kf across tokens or grapheme groups
-        tokens = [t for t in cue_text.split(" ") if t]
-        if len(tokens) <= 1:
-            tokens = split_khmer_graphemes(cue_text) or [cue_text]
-            sep = ""
-        else:
-            sep = " "
-        cs_per = max(5, int(round((dur_ms / 10.0) / max(1, len(tokens)))))
-        body = sep.join(f"{{\\kf{cs_per}}}{_escape_ass_text(tok)}" for tok in tokens)
+        # Progressive karaoke highlight using \kf across lines and syllable/word units
+        raw_lines = cue_text.split("\n")
+        line_parts: List[List[str]] = []
+        total_units = 0
+        for ln in raw_lines:
+            toks = [t for t in ln.split(" ") if t]
+            if len(toks) <= 1:
+                toks = (split_khmer_syllables(ln) if is_khmer_text(ln) else split_khmer_graphemes(ln)) or ([ln] if ln else [])
+                line_parts.append(toks)
+            else:
+                expanded_ln: List[str] = []
+                for i, t in enumerate(toks):
+                    subs = split_khmer_syllables(t) if is_khmer_text(t) else [t]
+                    for j, s_tok in enumerate(subs):
+                        expanded_ln.append((" " + s_tok) if (i > 0 and j == 0) else s_tok)
+                line_parts.append(expanded_ln)
+            total_units += len(line_parts[-1])
+        cs_per = max(5, int(round((dur_ms / 10.0) / max(1, total_units))))
+        rendered_lines = [
+            "".join(f"{{\\kf{cs_per}}}{_escape_ass_text(tok)}" for tok in parts)
+            for parts in line_parts
+        ]
+        body = "\\N".join(rendered_lines)
         return [(start, end, f"{{{pos}\\1c{highlight_ass}\\2c{primary_ass}}}{body}")]
 
     if style == "Typewriter":
@@ -212,7 +491,10 @@ def _build_style_animation_events(
         return events
 
     if style == "One Word":
-        tokens = [t for t in cue_text.split(" ") if t]
+        raw_tokens = [t for t in cue_text.replace("\n", " ").split(" ") if t]
+        tokens: List[str] = []
+        for t in raw_tokens:
+            tokens.extend(split_khmer_syllables(t) if is_khmer_text(t) else [t])
         if len(tokens) <= 1:
             return [(start, end, f"{{{pos}\\1c{highlight_ass}\\fscx90\\fscy90\\t(0,90,\\fscx112\\fscy112)\\t(90,180,\\fscx100\\fscy100)}}{safe}")]
         events = []
@@ -276,10 +558,13 @@ def generate_ass_subtitles(
     outline_ass = hex_to_ass_color(caption_cfg.outline_color_hex, caption_cfg.opacity)
     back_ass = hex_to_ass_color("#000000", 0.55 * caption_cfg.opacity)
 
-    # Center anchor of normalized caption box
+    # Center anchor and safe horizontal wrap width inside the user's caption box
     cx, cy, cw, ch = caption_cfg.rect.to_pixels(canvas_w, canvas_h)
     pos_x = cx + cw // 2
     pos_y = cy + ch // 2
+    safe_box_w = max(140, min(cw, canvas_w - 48))
+    margin_l = max(24, cx)
+    margin_r = max(24, canvas_w - (cx + cw))
 
     lines: List[str] = [
         "[Script Info]",
@@ -288,12 +573,12 @@ def generate_ass_subtitles(
         f"PlayResX: {canvas_w}",
         f"PlayResY: {canvas_h}",
         "ScaledBorderAndShadow: yes",
-        "WrapStyle: 2",
+        "WrapStyle: 0",
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         # Rule §3.6: Spacing=0 for Khmer coeng subscript shaping integrity
-        f"Style: Default,{font_family},{cal_size},{primary_ass},{highlight_ass},{outline_ass},{back_ass},-1,0,0,0,100,100,0,0,1,{outline},{shadow},5,24,24,24,1",
+        f"Style: Default,{font_family},{cal_size},{primary_ass},{highlight_ass},{outline_ass},{back_ass},-1,0,0,0,100,100,0,0,1,{outline},{shadow},5,{margin_l},{margin_r},24,1",
     ]
 
     # Optional Brand Custom Text overlay rendered via libass complex shaping (100% Khmer-safe!)
@@ -338,8 +623,9 @@ def generate_ass_subtitles(
             for idx, cue in enumerate(cues):
                 c_start = seg.start + idx * step
                 c_end = seg.end if idx == len(cues) - 1 else (seg.start + (idx + 1) * step)
+                wrapped_cue = wrap_caption_cue_to_width(cue, safe_box_w, caption_cfg.font_size)
                 evts = _build_style_animation_events(
-                    cue_text=cue,
+                    cue_text=wrapped_cue,
                     start=c_start,
                     end=c_end,
                     style=style_name,

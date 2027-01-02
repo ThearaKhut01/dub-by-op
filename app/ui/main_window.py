@@ -1590,7 +1590,11 @@ class MainWindow(FluentWindow):
             self.timeline.set_playhead(ts, follow=True)
         for seg in self.project.segments:
             if seg.start <= ts <= seg.end:
-                self.preview_original.set_sample_caption(seg.translated_text or seg.source_text)
+                self.preview_original.set_sample_caption(
+                    seg.translated_text or seg.source_text,
+                    seg_start=seg.start,
+                    seg_end=seg.end,
+                )
                 break
 
     def _sync_dubbed_preview_time(self, ts: float) -> None:
@@ -1609,7 +1613,11 @@ class MainWindow(FluentWindow):
         # Update caption preview and seek video previews (skip re-seeking if Live Mix is driving playback)
         for seg in self.project.segments:
             if seg.start <= ts <= seg.end:
-                self.preview_original.set_sample_caption(seg.translated_text or seg.source_text)
+                self.preview_original.set_sample_caption(
+                    seg.translated_text or seg.source_text,
+                    seg_start=seg.start,
+                    seg_end=seg.end,
+                )
                 break
         if not self.timeline._live_mix_playing:
             self.preview_original.seek_to(ts)
@@ -1654,7 +1662,11 @@ class MainWindow(FluentWindow):
             seg = self.project.segments[row]
             if hasattr(self, "timeline"):
                 self.timeline.set_selected_segment(row)
-            self.preview_original.set_sample_caption(seg.translated_text or seg.source_text)
+            self.preview_original.set_sample_caption(
+                seg.translated_text or seg.source_text,
+                seg_start=seg.start,
+                seg_end=seg.end,
+            )
             self.preview_original.seek_to(seg.start)
             if self.project.dubbed_video and Path(self.project.dubbed_video).exists():
                 self.preview_design.seek_to(seg.start)

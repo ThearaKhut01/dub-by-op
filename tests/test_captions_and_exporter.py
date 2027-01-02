@@ -21,17 +21,77 @@ from app.engines.exporter import (
     compute_proportional_outline_shadow,
     generate_ass_subtitles,
     split_khmer_graphemes,
+    split_khmer_syllables,
+    wrap_caption_cue_to_width,
 )
 
 
 def test_khmer_font_calibration_and_outline_shadow():
-    assert calibrate_ass_fontsize(50, "Leelawadee UI") == 66 or calibrate_ass_fontsize(50, "Leelawadee UI") == 67
+    assert calibrate_ass_fontsize(50, "Leelawadee UI") in (66, 67)
     assert calibrate_ass_fontsize(50, "Arial") == 56
+    assert calibrate_ass_fontsize(29, "Khmer UI") == 32
+    assert calibrate_ass_fontsize(40, "Noto Sans Khmer") == 77
+    assert calibrate_ass_fontsize(40, "Battambang") == 64
+    assert calibrate_ass_fontsize(40, "Kantumruy Pro") == 61
 
     out_small, shad_small = compute_proportional_outline_shadow(30)
     out_large, shad_large = compute_proportional_outline_shadow(90)
     assert out_large > out_small
     assert shad_large > shad_small
+
+
+def test_khmer_syllable_boundary_never_splits_mid_word():
+    # Exact reported bug: "ខ្ញុំចង់ទៅដែរតើបង។" must NEVER split "ដែរ" into "ដែ" + "រ"
+    sample = "ខ្ញុំចង់ទៅដែរតើបង។"
+    syllables = split_khmer_syllables(sample)
+    assert syllables == ["ខ្ញុំ", "ចង់", "ទៅ", "ដែរ", "តើ", "បង។"]
+
+    for wpc in (1, 2, 3, 4, 5):
+        cues = chunk_caption_cues(sample, words_per_cue=wpc)
+        assert "".join(cues) == sample
+        assert all(not c.endswith("ដែ") and not c.startswith("រ") for c in cues), f"Broken 'ដែរ' at wpc={wpc}: {cues}"
+        assert any("ដែរ" in c for c in cues), f"'ដែរ' split across cues at wpc={wpc}: {cues}"
+
+    # Line wrapping under a tight width must also break ONLY at syllable boundaries
+    wrapped = wrap_caption_cue_to_width(sample, max_width_px=190, preview_font_px=29)
+    assert "\n" in wrapped
+    lines = wrapped.splitlines()
+    assert "".join(lines) == sample
+    assert any("ដែរ" in ln for ln in lines), f"Wrapping broke 'ដែរ': {lines}"
+
+    # Coeng subscripts, register shifters (៉), dependent vowels, and 'របស់' stay intact
+    drama = "នាងខ្ញុំមកតាមបញ្ជារបស់អ្នកប្រុសម៉េងយូ"
+    syls = split_khmer_syllables(drama)
+    assert "ខ្ញុំ" in syls
+    assert "បញ្ជា" in syls
+    assert "របស់" in syls
+    assert "អ្នក" in syls
+    assert "ប្រុស" in syls
+    assert "ម៉េង" in syls
+
+
+def test_khmer_clause_spaced_words_per_cue_and_box_wrapping(tmp_path: Path):
+    # Khmer sentence with only 1 space between two long clauses must still split when words_per_cue=2
+    text = "ជាសួយសារអាករ ដែលបេសកជនថ្វាយចូលវាំង"
+    cues = chunk_caption_cues(text, words_per_cue=2)
+    assert len(cues) >= 3
+    assert all(len(split_khmer_graphemes(c)) > 1 for c in cues)
+
+    # Box wrapping inserts explicit line break for long cues without breaking coeng subscripts
+    wrapped = wrap_caption_cue_to_width(text, max_width_px=380, preview_font_px=29)
+    assert "\n" in wrapped
+    for line in wrapped.splitlines():
+        assert not line.startswith("\u17D2")
+        assert not line.endswith("\u17D2")
+
+    # Generated Karaoke ASS uses WrapStyle: 0 and emits multiple Dialogue cues for Words=2
+    segs = [DubSegment(id="s1", index=0, start=0.0, end=3.0, translated_text=text)]
+    cfg = CaptionConfig(enabled=True, style="Karaoke", font_family="Khmer UI", font_size=29, words_per_cue=2)
+    ass_file = generate_ass_subtitles(segs, cfg, 720, 1280, tmp_path / "karaoke.ass")
+    content = ass_file.read_text(encoding="utf-8-sig")
+    assert "WrapStyle: 0" in content
+    dialogues = [ln for ln in content.splitlines() if ln.startswith("Dialogue:")]
+    assert len(dialogues) == len(cues)
 
 
 def test_khmer_grapheme_clustering_and_no_one_letter_orphans():
